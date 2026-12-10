@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Install a *remote* docker-proxy host's Caddy local-CA root certificate into
+# THIS machine, so this machine trusts the certificates that remote proxy
+# serves (e.g. browsing its hosted sites, or resolving a Composer/Repman repo
+# it hosts, across a Tailnet).
+#
+# Run this ON the machine that needs the trust (the "other way round" from a
+# push): it pulls the root CA from the source host over SSH and installs it
+# locally. The source only needs a running Caddy container reachable via SSH;
+# it does not run anything else for us.
+#
+# There are two independent trust stores on a Mac, and they don't share:
+#
+#   --browser   the macOS System keychain. Trusted by Safari/Chrome and the
+#               system `curl`, but NOT by Homebrew's OpenSSL, so Composer,
+#               `git`, and the Homebrew `php`/`curl` don't consult it.
+#
+#   --homebrew  Homebrew's OpenSSL CA *bundle* (the file `openssl.cafile`
+#               points at). Trusted by anything linked against Homebrew
+#               OpenSSL (Composer's libcurl, `git`, `php`) but NOT by the
+#               keychain-based tools.
+#
+#   --all       both of the above (the default when no target flag is given).
+#
+# Why the Homebrew side appends to the BUNDLE and not the capath dir: OpenSSL
+# 3.6's on-demand hashed-directory (capath) lookup will not match Caddy's root
+# by name, even with a correct `subject_hash` symlink in place: a public root
+# in the same capath resolves fine, this one never does, while loading the very
+# same cert as a CAfile/bundle entry works every time. So the bundle is the
+# only reliable injection point for the OpenSSL-based tools. (Consequence:
+# Composer's `capath` config can't fix this either; it must be the bundle.)
+#
+# IMPORTANT: the --browser target must run from a Terminal in the logged-in
+# desktop session, not over SSH into this machine. `security add-trusted-cert
+# -d` writes System (admin) trust settings via SecTrustSettingsSetTrustSettings,
+# which is gated by the macOS SecurityAgent authorisation dialog. That dialog
+# can only be presented to a process inside the console/Aqua session, so:
+#   * From Terminal.app on the desktop → you get the normal password dialog and
+#     the install succeeds.
+#   * Over an SSH session → the process isn't in the GUI session, the agent
+#     can't attach, and the request is denied outright:
+#       "The authorization was denied since no user interaction was possible."
+#     or a bare  NO (-60005)  (errAuthorizationDenied). There is no shell-only
+#     bypass for this on current macOS; even flipping the authorization DB
+#     needs the same agent. Fetching the cert over SSH is fine; it's only the
+#     keychain write that needs the desktop session. The --homebrew target has
+#     no such constraint: it's a plain file append and runs fine over SSH.
+#
+# Idempotent per target: a no-op when this exact CA is already trusted in the
+# store being written.
+
+SCRIPT_NAME="$(basename "$0")"
+
+DEFAULT_CONTAINER="caddy-proxy"
+DEFAULT_CERT_PATH="/data/caddy/pki/authorities/local/root.crt"
+KEYCHAIN="/Library/Keychains/System.keychain"
+
+LOCAL_TMP=""
+FETCH_ERR=""
+
+cleanup() {
+  [[ -n "$LOCAL_TMP"  && -f "$LOCAL_TMP"  ]] && rm -f "$LOCAL_TMP"
+  [[ -n "$FETCH_ERR"  && -f "$FETCH_ERR"  ]] && rm -f "$FETCH_ERR"
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [--browser] [--homebrew] [--all]
+                    [--container <name>] [--cert-path <path>]
+                    <ssh-source> [-h|--help|/?]
+
+Pull a remote docker-proxy host's Caddy local-CA root certificate and install
+it as a trusted root on THIS machine. Run this on the machine that needs to
+trust the remote proxy.
+
+Arguments:
+  <ssh-source>        The remote proxy host as ssh would address it: an ssh
+                      config alias, user@host, or a Tailscale MagicDNS name
+                      (e.g. user@proxyhost.tailnet-name.ts.net).
+
+Target options (choose where to install trust; default is --all):
+  --browser           Install into the macOS System keychain. Trusted by
+                      browsers and the system curl. Needs the desktop session
+                      (raises a macOS authorisation dialog). See Notes.
+  --homebrew          Append to Homebrew's OpenSSL CA bundle. Trusted by
+                      Composer, git, and the Homebrew php/curl. Runs over SSH.
+  --all               Both of the above (the default if no target is given).
+
+Other options:
+  --container <name>  Caddy container name on the source host to read the cert
+                      from (default: $DEFAULT_CONTAINER)
+  --cert-path <path>  Path to the root cert inside that container
+                      (default: $DEFAULT_CERT_PATH)
+  -h, --help, /?      Show this help message and exit
+
+Notes:
+  * --browser must run from a Terminal in the logged-in desktop session, NOT
+    over SSH into this machine. The System-keychain trust write needs the
+    macOS authorisation dialog, which only appears for a process in the GUI
+    session. You'll get an admin-credentials prompt for it.
+  * --homebrew is a plain file append (sudo only if the bundle isn't writable
+    by you) and works fine over SSH. 'brew upgrade ca-certificates' regenerates
+    that bundle and drops this entry; re-run '$SCRIPT_NAME --homebrew ...'
+    after such an upgrade.
+  * The source host just needs its Caddy container running and SSH reachable.
+  * Idempotent per target: a no-op if that store already trusts this CA.
+
+Examples:
+  $SCRIPT_NAME user@proxyhost.tailnet-name.ts.net   # --all (both stores)
+  $SCRIPT_NAME --homebrew proxyhost                 # Composer/git only
+  $SCRIPT_NAME --browser proxyhost                  # keychain only
+EOF
+}
+
+cert_sha1() {
+  openssl x509 -in "$1" -noout -fingerprint -sha1 \
+    | awk -F= '{print $2}' | tr -d ':'
+}
+
+# Find the Homebrew OpenSSL CA bundle (the file `openssl.cafile` resolves to).
+# Prefer `brew --prefix` so we track a non-standard install; fall back to the
+# well-known Apple-Silicon and Intel locations.
+locate_homebrew_bundle() {
+  local prefix bundle
+  if command -v brew >/dev/null 2>&1; then
+    prefix="$(brew --prefix 2>/dev/null || true)"
+    if [[ -n "$prefix" && -f "$prefix/etc/ca-certificates/cert.pem" ]]; then
+      echo "$prefix/etc/ca-certificates/cert.pem"
+      return 0
+    fi
+  fi
+  for bundle in /opt/homebrew/etc/ca-certificates/cert.pem \
+                /usr/local/etc/ca-certificates/cert.pem; do
+    [[ -f "$bundle" ]] && { echo "$bundle"; return 0; }
+  done
+  return 1
+}
+
+# Exact idempotency: does the bundle already hold a cert with this SHA-1? A
+# substring match on the PEM body is NOT safe here: Caddy's roots share an
+# identical DER prefix (same DN, same P-256 SPKI header), so early base64 lines
+# collide between distinct roots. Only a per-cert fingerprint comparison is
+# reliable, so split the bundle into cert blocks and fingerprint each.
+bundle_has_sha1() {
+  local bundle="$1" want="$2" line inblock=0 block="" got
+  while IFS= read -r line; do
+    case "$line" in
+      *"BEGIN CERTIFICATE"*) inblock=1; block="$line"$'\n' ;;
+      *"END CERTIFICATE"*)
+        block="$block$line"$'\n'
+        got="$(printf '%s' "$block" | openssl x509 -noout -fingerprint -sha1 2>/dev/null \
+               | awk -F= '{print $2}' | tr -d ':')"
+        [[ "$got" == "$want" ]] && return 0
+        inblock=0; block="" ;;
+      *) [[ $inblock -eq 1 ]] && block="$block$line"$'\n' ;;
+    esac
+  done < "$bundle"
+  return 1
+}
+
+# --browser: trust the CA in the macOS System keychain.
+install_browser() {
+  if [[ "$(uname -s 2>/dev/null)" != "Darwin" ]]; then
+    echo "Error [--browser]: the System keychain target is macOS-only; run it on the Mac that needs the trust." >&2
+    return 1
+  fi
+
+  # Idempotency: is this exact CA already a trusted root here? Reading the
+  # System keychain needs no sudo, so the common re-run stays prompt-free.
+  if grep -qi "SHA-1 hash: ${SHA1}" <<<"$(security find-certificate -a -Z "$KEYCHAIN" \
+      2>/dev/null)"; then
+    echo "System keychain already trusts this CA (SHA-1 ${SHA1}); nothing to do."
+    return 0
+  fi
+
+  # This raises the macOS authorisation dialog; it only appears for a process
+  # in the logged-in desktop session, so over SSH it fails with a denial
+  # (-60005) rather than prompting.
+  if ! sudo security add-trusted-cert -d -r trustRoot -k "$KEYCHAIN" "$LOCAL_TMP"; then
+    echo "Error [--browser]: installing the trusted root was denied." >&2
+    echo "Hint: if you ran this over SSH, run it instead from a Terminal in the" >&2
+    echo "      logged-in desktop session on this machine. The trust-store" >&2
+    echo "      authorisation dialog can't be shown to an SSH session." >&2
+    return 1
+  fi
+
+  echo "Installed CA (SHA-1 ${SHA1}) into the System keychain."
+  echo "  -> browsers and the system curl now trust '$SSH_SOURCE'."
+}
+
+# --homebrew: append the CA to Homebrew's OpenSSL CA bundle.
+install_homebrew() {
+  local bundle marker
+  if ! bundle="$(locate_homebrew_bundle)"; then
+    echo "Error [--homebrew]: could not find a Homebrew OpenSSL CA bundle." >&2
+    echo "  Looked via 'brew --prefix' and at /opt/homebrew and /usr/local." >&2
+    echo "  Install it (brew install ca-certificates) or use --browser only." >&2
+    return 1
+  fi
+
+  # Idempotency keys on the CA's actual SHA-1, so it's a no-op whether the
+  # previous copy was written by this script or by hand, and it correctly
+  # re-adds after 'brew upgrade ca-certificates' wipes the append. The marker
+  # line is for humans only. A cheap PEM-body grep pre-filters: if a body line
+  # is absent the cert can't be here (skip the ~200-cert exact scan); if it's
+  # present it may be a prefix collision with another Caddy root, so confirm by
+  # fingerprint before calling it a no-op.
+  marker="# docker-proxy $SCRIPT_NAME: Caddy Local Authority root SHA-1 ${SHA1} (from ${SSH_SOURCE})"
+  local needle present=false
+  needle="$(grep -v -- '-----' "$LOCAL_TMP" | sed -n '2p')"
+  if [[ -z "$needle" ]] || grep -qF "$needle" "$bundle" 2>/dev/null; then
+    bundle_has_sha1 "$bundle" "$SHA1" && present=true
+  fi
+  if $present; then
+    echo "Homebrew CA bundle already trusts this CA (SHA-1 ${SHA1}); nothing to do."
+    echo "  bundle: $bundle"
+    return 0
+  fi
+
+  if [[ -w "$bundle" ]]; then
+    { printf '\n%s\n' "$marker"; cat "$LOCAL_TMP"; } >> "$bundle"
+  else
+    echo "The CA bundle isn't writable by you; using sudo to append."
+    { printf '\n%s\n' "$marker"; cat "$LOCAL_TMP"; } | sudo tee -a "$bundle" >/dev/null
+  fi
+
+  echo "Appended CA (SHA-1 ${SHA1}) to the Homebrew CA bundle."
+  echo "  bundle: $bundle"
+  echo "  -> Composer, git and the Homebrew php/curl now trust '$SSH_SOURCE'."
+  echo "  Note: 'brew upgrade ca-certificates' regenerates this bundle and drops"
+  echo "        this entry; re-run '$SCRIPT_NAME --homebrew $SSH_SOURCE' after it."
+}
+
+CONTAINER="$DEFAULT_CONTAINER"
+CERT_PATH="$DEFAULT_CERT_PATH"
+SSH_SOURCE=""
+DO_BROWSER=false
+DO_HOMEBREW=false
+TARGET_SET=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help|/?)
+      usage
+      exit 0
+      ;;
+    --browser)
+      DO_BROWSER=true; TARGET_SET=true; shift
+      ;;
+    --homebrew)
+      DO_HOMEBREW=true; TARGET_SET=true; shift
+      ;;
+    --all)
+      DO_BROWSER=true; DO_HOMEBREW=true; TARGET_SET=true; shift
+      ;;
+    --container)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --container requires a value." >&2
+        exit 1
+      fi
+      CONTAINER="$2"
+      shift 2
+      ;;
+    --cert-path)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --cert-path requires a value." >&2
+        exit 1
+      fi
+      CERT_PATH="$2"
+      shift 2
+      ;;
+    -*)
+      echo "Error: Unknown option '$1'." >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [[ -n "$SSH_SOURCE" ]]; then
+        echo "Error: only one ssh-source is supported (got '$SSH_SOURCE' and '$1')." >&2
+        exit 1
+      fi
+      SSH_SOURCE="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$SSH_SOURCE" ]]; then
+  echo "Error: an ssh-source is required (user@host, alias, or MagicDNS name)." >&2
+  usage >&2
+  exit 1
+fi
+
+# No target flag → do both, so a plain invocation trusts the proxy everywhere.
+if ! $TARGET_SET; then
+  DO_BROWSER=true
+  DO_HOMEBREW=true
+fi
+
+# 1. Pull the root CA from the source host's running container.
+LOCAL_TMP="$(mktemp)"
+FETCH_ERR="$(mktemp)"
+
+# Preflight the SSH connection on its own, with stderr visible, so auth or
+# first-connect host-key problems report clearly (and a host-key prompt is
+# answerable on the TTY) instead of masquerading as a missing container.
+if ! ssh "$SSH_SOURCE" true; then
+  echo "Error: cannot open an SSH session to '$SSH_SOURCE'." >&2
+  echo "Hint: confirm it's reachable and your key / its host key are accepted" >&2
+  echo "      (try:  ssh $SSH_SOURCE true)." >&2
+  exit 1
+fi
+
+# `cat` streams the PEM as-is (text, so SSH won't mangle it); reading it needs
+# no knowledge of the source's checkout path, just the container name. Docker
+# Desktop's CLI lives in /usr/local/bin (or Homebrew's /opt/homebrew/bin),
+# which a non-interactive SSH shell often drops from PATH, so resolve the
+# binary explicitly on the source rather than trusting PATH. Container name and
+# cert path are passed as positional args to avoid quoting them into a string.
+if ! ssh "$SSH_SOURCE" sh -s "$CONTAINER" "$CERT_PATH" > "$LOCAL_TMP" 2>"$FETCH_ERR" <<'REMOTE'
+d=$(command -v docker 2>/dev/null || true)
+if [ -z "$d" ]; then
+  for p in /usr/local/bin/docker /opt/homebrew/bin/docker; do
+    [ -x "$p" ] && d="$p" && break
+  done
+fi
+[ -z "$d" ] && { echo "docker CLI not found (looked on PATH, /usr/local/bin, /opt/homebrew/bin)" >&2; exit 127; }
+exec "$d" exec "$1" cat "$2"
+REMOTE
+then
+  echo "Error: could not read $CERT_PATH from container '$CONTAINER' on '$SSH_SOURCE'." >&2
+  if [[ -s "$FETCH_ERR" ]]; then
+    echo "--- the source host reported: ---" >&2
+    sed 's/^/  /' "$FETCH_ERR" >&2
+  fi
+  echo "Hint: check the container is running there (docker ps --filter name=$CONTAINER)." >&2
+  exit 1
+fi
+if ! openssl x509 -in "$LOCAL_TMP" -noout >/dev/null 2>&1; then
+  echo "Error: what came back from '$SSH_SOURCE' is not a PEM certificate." >&2
+  echo "Hint: verify the cert path inside the container: $CERT_PATH" >&2
+  exit 1
+fi
+
+SHA1="$(cert_sha1 "$LOCAL_TMP")"
+
+# 2. Install into each requested store. Do the non-interactive Homebrew append
+#    first so that, when both are requested over SSH, Composer/git trust still
+#    lands even though the keychain write then fails for want of a GUI session.
+#    Each target is independent: a failure in one doesn't abort the other, but
+#    the script exits non-zero if any requested target failed.
+rc=0
+if $DO_HOMEBREW; then install_homebrew || rc=1; fi
+if $DO_BROWSER;  then install_browser  || rc=1; fi
+
+exit $rc

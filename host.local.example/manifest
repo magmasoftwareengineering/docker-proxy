@@ -1,0 +1,31 @@
+# Host-local files this stack needs on any host that serves it.
+#
+# Copy to host.local/manifest (gitignored) and list your own files. Every real
+# site block lives in sites/*.caddy, and those are gitignored by design: per-project
+# routing is local to each host. So a fresh checkout on a new host starts up, but routes
+# nothing until those files are put in place. This manifest records which files a host
+# needs before it can serve, so the answer is written down instead of being discovered by
+# a 404.
+#
+# The CONTENTS stay out of git. Deployment tooling can read the list and copy each file
+# from a host that already serves the stack.
+#
+# Format:  <phase> <path> <mode> <owner>
+#
+#   phase  'pre' (place before the code tree is synced) or 'post' (after)
+#   path   relative to the stack's root
+#   mode   octal permissions to set on the copy
+#   owner  uid:gid to set on the copy
+#
+# Gitignored itself, so list it too if your tooling should carry it to new hosts.
+pre   host.local/manifest                            644  0:0
+pre   sites/example-edge.caddy.global                644  0:0
+pre   sites/app.caddy                                644  0:0
+pre   sites/files.caddy                              644  0:0
+
+# Files that are DELIBERATELY ABSENT are worth recording too, with the reason, so
+# nobody later "fixes" the omission. For example:
+#
+#   docker-compose.override.yml
+#     Per-host by design: bind mounts, published ports and extra modules differ
+#     between hosts. Its .dist template is tracked; the live file is not.

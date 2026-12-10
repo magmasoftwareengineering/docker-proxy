@@ -1,0 +1,1124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Walk the docker-proxy pipeline stage-by-stage for a single hostname and
+# report PASS / FAIL / SKIP per check, with a hint for each failure pointing
+# at the most likely fix.
+#
+# The stages mirror the request path from name resolution → host curl → Caddy →
+# upstream → upstream vhost selection, plus a final no-`-k` curl to catch a
+# missing local-CA install. Each stage is intentionally narrow so a failure
+# pinpoints one layer.
+#
+# Topology-aware: works for the local-dev model (hostnames in /etc/hosts →
+# 127.0.0.1, container upstreams on the shared caddy-proxy network) *and* for
+# deployed boxes that blend it with real DNS and host-based upstreams:
+# names resolved via public DNS, and a `reverse_proxy` to host.docker.internal
+# (the host's own Apache/nginx via the host-gateway / extra_hosts) rather than
+# a container. Such upstreams aren't containers, so the container/shared-network
+# stages adapt instead of reporting a spurious failure.
+#
+# Re-runnable; read-only (no docker mutations).
+
+SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CADDYFILE="$PROJECT_ROOT/Caddyfile"
+CADDY_CONTAINER="caddy-proxy"
+PROXY_NETWORK="caddy-proxy"
+
+VERBOSE=0
+TARGET=""
+
+if [[ -t 1 ]]; then
+  C_PASS=$'\033[32m'; C_FAIL=$'\033[31m'; C_SKIP=$'\033[33m'
+  C_DIM=$'\033[2m'; C_BOLD=$'\033[1m'; C_RESET=$'\033[0m'
+else
+  C_PASS=""; C_FAIL=""; C_SKIP=""; C_DIM=""; C_BOLD=""; C_RESET=""
+fi
+
+ALL_MODE=0
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [-v|--verbose] <hostname>
+       $SCRIPT_NAME [-v|--verbose] --all
+       $SCRIPT_NAME -h|--help|/?
+
+Diagnose the docker-proxy pipeline. Prints PASS / FAIL / SKIP for each stage
+with a remediation hint on failure. Bails after the upstream-container check
+if the upstream isn't running; no point probing network / TLS / vhost if the
+target's down.
+
+Options:
+  --all               Iterate every hostname routed by the Caddyfile.
+                      Hostnames whose upstream container isn't running are
+                      reported as UPSTREAM-DOWN and skipped past stage 5.
+  -v, --verbose       Print underlying command output for each stage.
+  -h, --help, /?      Show this help and exit.
+
+Stages:
+   1. Name resolution         7. DNS lookup from Caddy
+   2. Caddy container         8. Upstream reachable from Caddy
+   3. Caddyfile routing       9. Upstream serves correct vhost
+   4. Loaded config (live)   10. End-to-end via Caddy
+   5. Upstream container/host 11. CA trust (HTTPS only)
+   6. Shared network (N/A for host upstreams)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help|/?) usage; exit 0 ;;
+    -v|--verbose) VERBOSE=1; shift ;;
+    --all)        ALL_MODE=1; shift ;;
+    --) shift; break ;;
+    -*)
+      echo "Error: unknown option '$1'." >&2
+      usage >&2; exit 1
+      ;;
+    *)
+      if [[ -n "$TARGET" ]]; then
+        echo "Error: only one hostname is supported (got '$TARGET' and '$1')." >&2
+        exit 1
+      fi
+      TARGET="$1"; shift
+      ;;
+  esac
+done
+
+if [[ "$ALL_MODE" == "1" && -n "$TARGET" ]]; then
+  echo "Error: --all and a hostname argument are mutually exclusive." >&2
+  exit 1
+fi
+if [[ "$ALL_MODE" != "1" && -z "$TARGET" ]]; then
+  echo "Error: hostname is required (or pass --all)." >&2
+  usage >&2; exit 1
+fi
+
+STAGE_NUM=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+
+emit() {
+  local status="$1" desc="$2" hint="${3:-}"
+  STAGE_NUM=$((STAGE_NUM + 1))
+  local tag
+  case "$status" in
+    PASS) tag="${C_PASS}PASS${C_RESET}" ;;
+    FAIL) tag="${C_FAIL}FAIL${C_RESET}"; FAIL_COUNT=$((FAIL_COUNT + 1)) ;;
+    SKIP) tag="${C_SKIP}SKIP${C_RESET}"; SKIP_COUNT=$((SKIP_COUNT + 1)) ;;
+    *)    tag="$status" ;;
+  esac
+  printf '%2d. %s  %s\n' "$STAGE_NUM" "$tag" "$desc"
+  if [[ -n "$hint" && "$status" != "PASS" ]]; then
+    local first=1
+    while IFS= read -r hint_line; do
+      if [[ "$first" == "1" ]]; then
+        printf '       %s↳ %s%s\n' "$C_DIM" "$hint_line" "$C_RESET"
+        first=0
+      else
+        printf '       %s  %s%s\n' "$C_DIM" "$hint_line" "$C_RESET"
+      fi
+    done <<<"$hint"
+  fi
+}
+
+vlog() {
+  [[ "$VERBOSE" == "1" ]] || return 0
+  [[ -z "${1:-}" ]] && return 0
+  printf '%s' "$1" | sed 's/^/       │ /'
+  printf '\n'
+}
+
+# Print an indented advisory under the stage just emitted. Unlike emit's hint,
+# this shows on PASS too, for stages that succeed while answering a narrower
+# question than their wording implies.
+note() {
+  local first=1 line
+  while IFS= read -r line; do
+    if [[ "$first" == "1" ]]; then
+      printf '       %s↳ %s%s\n' "$C_DIM" "$line" "$C_RESET"
+      first=0
+    else
+      printf '       %s  %s%s\n' "$C_DIM" "$line" "$C_RESET"
+    fi
+  done <<<"$1"
+}
+
+# Map a chunk of wget/curl stderr to a short symbolic class. Same vocabulary
+# is reused by hint_for_failure, so stages 8 + 9 + 11 give consistent advice.
+classify_tls_error() {
+  local out="$1"
+  # Checked first: a missing probe binary is a tooling gap, not a TLS fault, and
+  # its stderr matches none of the patterns below, so it would otherwise land in
+  # 'unknown' and read as a site failure.
+  if   grep -qiE '(curl|wget|openssl): not found|command not found'       <<<"$out"; then echo "probe-tool-missing"
+  elif grep -qiE 'tlsv1 alert internal error|SSL alert number 80'         <<<"$out"; then echo "alert-internal-error"
+  elif grep -qiE 'tlsv1 alert unrecognized name|SSL alert number 112'     <<<"$out"; then echo "alert-unrecognized-name"
+  elif grep -qiE 'tlsv1 alert handshake failure|SSL alert number 40'      <<<"$out"; then echo "alert-handshake-failure"
+  elif grep -qiE 'tlsv1 alert protocol version|SSL alert number 70'       <<<"$out"; then echo "alert-protocol-version"
+  elif grep -qiE 'tlsv1 alert'                                            <<<"$out"; then echo "tls-alert-other"
+  elif grep -qiE 'self.signed certificate|certificate verify failed|unable to (get|verify) (local )?issuer|untrusted root' <<<"$out"; then echo "cert-untrusted"
+  elif grep -qiE 'connection refused'                                     <<<"$out"; then echo "connection-refused"
+  elif grep -qiE 'connection reset|peer closed|EOF occurred|read of length 0' <<<"$out"; then echo "connection-reset"
+  elif grep -qiE 'timed out|timeout'                                      <<<"$out"; then echo "timeout"
+  elif grep -qiE 'unable to resolve|bad address|name or service not known' <<<"$out"; then echo "dns-failure"
+  elif grep -qiE 'ssl_connect|ssl3_read|ssl handshake|no shared cipher|certificate'  <<<"$out"; then echo "tls-handshake-other"
+  else echo "unknown"
+  fi
+}
+
+# Produce a multi-line remediation hint for a given classifier label.
+# Reads $UPSTREAM_HOST, $UPSTREAM_PORT, $UPSTREAM_IS_CADDY, $PROJECT_ROOT.
+hint_for_failure() {
+  local cls="$1"
+  case "$cls" in
+    connection-refused)
+      cat <<EOF
+upstream isn't listening on :$UPSTREAM_PORT inside the container
+check:  docker exec $UPSTREAM_HOST netstat -ltn   (or ss -ltn)
+logs:   docker logs --tail 50 $UPSTREAM_HOST
+also verify the Caddyfile upstream port matches the upstream's actual listener
+EOF
+      ;;
+    connection-reset)
+      cat <<EOF
+TCP connected but the upstream dropped the connection mid-handshake
+often a TLS misconfig (no matching cipher, expired cert) or the process crashed
+check:  docker logs --tail 50 $UPSTREAM_HOST
+EOF
+      ;;
+    timeout)
+      cat <<EOF
+no response within timeout: port may be filtered, listener stuck, or wrong port
+check:  docker exec $UPSTREAM_HOST netstat -ltn | grep :$UPSTREAM_PORT
+logs:   docker logs --tail 50 $UPSTREAM_HOST
+EOF
+      ;;
+    alert-internal-error|alert-unrecognized-name)
+      if [[ "$UPSTREAM_IS_CADDY" == "1" ]]; then
+        cat <<EOF
+upstream is Caddy and refused the handshake: SNI '$UPSTREAM_HOST' has no cert policy
+Caddy-as-upstream picks the cert by SNI, not by Host header. Two fixes:
+ (a) split this Caddyfile block per hostname; inside each transport block add:
+       tls_server_name <that-hostname>
+     (no placeholders allowed, so one block per name)
+ (b) on the upstream Caddy, drop 'tls internal' + auto-HTTPS so it serves
+     plain HTTP on :80, then proxy here to  http://$UPSTREAM_HOST:80
+     (TLS terminates once at caddy-proxy, cleaner long term)
+EOF
+      else
+        cat <<EOF
+upstream rejected SNI '$UPSTREAM_HOST': it picks vhost/cert by SNI but has no policy for that name
+fix: in the transport block, add  tls_server_name <expected-hostname>
+     (one Caddyfile block per upstream hostname, since placeholders aren't allowed)
+EOF
+      fi
+      ;;
+    alert-handshake-failure)
+      # The caddy image ships no openssl, so probe from a throwaway container on
+      # the same network instead. -servername is essential: Caddy dials with SNI,
+      # and an s_client without it can succeed while the real path still fails.
+      cat <<EOF
+TLS handshake rejected (likely no shared cipher, or upstream requires a client cert)
+inspect with:
+  docker run --rm --network $PROXY_NETWORK alpine:3 sh -c \\
+    'apk add --no-cache openssl >/dev/null && echo | openssl s_client \\
+       -connect $UPSTREAM_HOST:$UPSTREAM_PORT -servername ${UPSTREAM_SNI:-$UPSTREAM_HOST} 2>&1' | head
+EOF
+      ;;
+    alert-protocol-version)
+      cat <<EOF
+TLS version mismatch between caddy-proxy and upstream
+upstream may be locked to TLS 1.0/1.1; upgrade upstream or pin its TLS version
+EOF
+      ;;
+    tls-alert-other|tls-handshake-other)
+      cat <<EOF
+TLS handshake failed for a reason not auto-classified
+re-run with --verbose to see the full wget/curl output and search Caddy's docs for the alert
+EOF
+      ;;
+    cert-untrusted)
+      cat <<EOF
+the host's trust store doesn't include Caddy's local CA
+fix:  $PROJECT_ROOT/bin/copy-ca-cert
+then reload the browser / restart any TLS-using app on the host
+EOF
+      ;;
+    dns-failure)
+      cat <<EOF
+DNS resolution failed inside the caddy-proxy container
+verify both containers are on '$PROXY_NETWORK' and the upstream's container_name matches
+EOF
+      ;;
+    probe-tool-missing)
+      cat <<EOF
+the probe binary isn't in the '$CADDY_CONTAINER' image: a gap in this script's
+tooling, NOT a fault in the site, the Caddyfile or the upstream
+check:  docker exec $CADDY_CONTAINER sh -c 'command -v curl'
+the caddy:2-alpine tag has shipped builds both with and without curl. If it's
+missing, 'docker compose pull' may restore it; to stop the tag moving under you,
+pin a known-good digest in $PROJECT_ROOT/docker-compose.yml
+EOF
+      ;;
+    *)
+      cat <<EOF
+unrecognised error; re-run with --verbose for the full output
+EOF
+      ;;
+  esac
+}
+
+# Stream the Caddyfile to stdout with every path-style `import` directive
+# recursively expanded inline. Snippet-name imports (bare words like
+# `import https_upstream`) are passed through untouched so the downstream
+# awk parsers can still distinguish them. Caddy resolves import paths
+# relative to the file being parsed, so we do the same. Glob matches that
+# resolve to zero files are silently dropped, matching Caddy's behaviour.
+# Depth-limited at 16 to defuse accidental cycles.
+expand_caddyfile() {
+  local file="${1:-$CADDYFILE}" depth="${2:-0}"
+  if [[ "$depth" -gt 16 ]]; then
+    echo "# diagnose: import depth limit exceeded at $file" >&2
+    return
+  fi
+  [[ -r "$file" ]] || return 0
+  local dir line stripped arg pattern match
+  dir="$(cd "$(dirname "$file")" && pwd)"
+  while IFS= read -r line; do
+    stripped="${line%%#*}"
+    if [[ "$stripped" =~ ^[[:space:]]*import[[:space:]]+(.+)$ ]]; then
+      arg="${BASH_REMATCH[1]}"
+      arg="${arg%"${arg##*[![:space:]]}"}"
+      # Path-like = contains a separator/glob char or starts with . or /.
+      # Anything else is treated as a snippet reference and passes through.
+      if [[ "$arg" == */* || "$arg" == *\** || "$arg" == *\?* || "$arg" == *\[* || "$arg" == .* || "$arg" == /* ]]; then
+        if [[ "$arg" == /* ]]; then pattern="$arg"; else pattern="$dir/$arg"; fi
+        for match in $pattern; do
+          [[ -e "$match" ]] && expand_caddyfile "$match" "$((depth + 1))"
+        done
+        continue
+      fi
+    fi
+    printf '%s\n' "$line"
+  done < "$file"
+}
+
+# Parse the Caddyfile block whose host list contains $TARGET. Tracks brace
+# depth so snippets and nested transport blocks don't confuse it. Outputs
+# five space-separated fields when matched, "-" for empty:
+#   <up_host> <up_port> <up_scheme> <target_scheme> <sni>
+# Schemes default to "https" (Caddy's default). The target scheme is "http"
+# when the matched site address in the Caddyfile has an explicit http:// prefix.
+parse_caddyfile_for_target() {
+  awk -v target="$TARGET" '
+    BEGIN { depth = 0; hosts = ""; matched = 0; in_snippet = 0
+            up_host = ""; up_port = ""; up_scheme = ""; tgt_scheme = ""; sni = "" }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      gsub(/[[:space:]]+$/, "", line)
+      if (line == "") next
+
+      n_open  = gsub(/\{/, "{", line)
+      n_close = gsub(/\}/, "}", line)
+
+      if (depth == 0 && n_open > 0) {
+        prefix = line
+        sub(/[[:space:]]*\{.*$/, "", prefix)
+        hosts = hosts (hosts ? " " : "") prefix
+        if (hosts ~ /^[[:space:]]*\(/) {
+          in_snippet = 1
+          matched = 0
+        } else {
+          in_snippet = 0
+          k = split(hosts, parts, /[,[:space:]]+/)
+          matched = 0
+          for (i = 1; i <= k; i++) {
+            site = parts[i]
+            sch = "https"
+            if (site ~ /^http:\/\//)  { sch = "http";  sub(/^http:\/\//,  "", site) }
+            if (site ~ /^https:\/\//) {                sub(/^https:\/\//, "", site) }
+            # Strip an optional :port suffix on the site address
+            sub(/:[0-9]+$/, "", site)
+            if (site == target) { matched = 1; tgt_scheme = sch; break }
+          }
+        }
+        depth += n_open - n_close
+        next
+      }
+
+      if (depth == 0) {
+        hosts = hosts (hosts ? " " : "") line
+        next
+      }
+
+      if (!in_snippet && matched) {
+        if (up_host == "" && match(line, /reverse_proxy[[:space:]]+/)) {
+          url = line
+          sub(/.*reverse_proxy[[:space:]]+/, "", url)
+          sub(/[[:space:]]+\{.*/, "", url)
+          sub(/[[:space:]]+$/, "", url)
+          up_scheme = (url ~ /^https:/) ? "https" : "http"
+          sub(/^https?:\/\//, "", url)
+          if (url ~ /:/) {
+            split(url, hp, ":")
+            up_host = hp[1]; up_port = hp[2]
+          } else {
+            up_host = url; up_port = (up_scheme == "https" ? "443" : "80")
+          }
+        }
+        if (sni == "" && match(line, /tls_server_name[[:space:]]+/)) {
+          s = line
+          sub(/.*tls_server_name[[:space:]]+/, "", s)
+          sub(/[[:space:]].*/, "", s)
+          sni = s
+        }
+      }
+
+      depth += n_open - n_close
+      if (depth == 0) {
+        if (matched && up_host != "") {
+          print up_host " " up_port " " up_scheme " " tgt_scheme " " (sni ? sni : "-")
+          exit 0
+        }
+        hosts = ""; matched = 0; in_snippet = 0
+        up_host = ""; up_port = ""; up_scheme = ""; tgt_scheme = ""; sni = ""
+      }
+    }
+  ' < <(expand_caddyfile)
+}
+
+UPSTREAM_HOST=""
+UPSTREAM_PORT=""
+UPSTREAM_SCHEME="https"
+UPSTREAM_SNI=""
+TARGET_SCHEME="https"
+UPSTREAM_IS_CADDY=0
+UPSTREAM_IS_HOST=0
+CADDY_OK=0
+UPSTREAM_OK=0
+NETWORK_OK=0
+E2E_OK=0
+TARGET_IP=""        # what $TARGET resolves to from this host ("" = unresolvable)
+LIVE_PROBE_DONE=0   # memoises probe_target_live
+LIVE_OUT=""         # headers from the live (real-DNS) probe
+LIVE_RC=0
+LIVE_VIA_CADDY=0    # 1 if the live response carried Caddy's Via header
+
+# Resolve a name from THIS host, using whatever resolver is available so the
+# check works on both Linux (getent) and macOS (dscacheutil), with dig/host as
+# fallbacks. Prints the first IP found, or nothing.
+resolve_name_host() {
+  local name="$1" ip=""
+  if command -v getent >/dev/null 2>&1; then
+    ip="$(getent ahosts "$name" 2>/dev/null | awk 'NR==1{print $1}')"
+  fi
+  if [[ -z "$ip" ]] && command -v dscacheutil >/dev/null 2>&1; then
+    ip="$(dscacheutil -q host -a name "$name" 2>/dev/null | awk -F': ' '/^ip_address/{print $2; exit}')"
+  fi
+  if [[ -z "$ip" ]] && command -v dig >/dev/null 2>&1; then
+    ip="$(dig +short "$name" A 2>/dev/null | awk '/^[0-9]+\./{print; exit}')"
+  fi
+  if [[ -z "$ip" ]] && command -v host >/dev/null 2>&1; then
+    ip="$(host -t A "$name" 2>/dev/null | awk '/has address/{print $NF; exit}')"
+  fi
+  printf '%s' "$ip"
+}
+
+# Every IP bound on this host. A name resolving to one of these reaches this
+# machine (and therefore this Caddy) rather than some other endpoint.
+host_own_ips() {
+  if command -v ip >/dev/null 2>&1; then
+    ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+  elif command -v ifconfig >/dev/null 2>&1; then
+    ifconfig 2>/dev/null | awk '/^[[:space:]]*inet6? /{print $2}'
+  fi
+}
+
+target_reaches_this_host() {
+  [[ -z "$TARGET_IP" ]] && return 1
+  case "$TARGET_IP" in
+    127.*|::1) return 0 ;;
+  esac
+  grep -qxF "$TARGET_IP" <<<"$(host_own_ips)"
+}
+
+# Is this host's Caddy actually in the path a browser takes for $TARGET?
+# Two independent signals: Caddy stamps a Via header on what it proxies, and a
+# name resolving to one of our own IPs must be landing here. Either suffices:
+# Via alone would misfire if a Caddy build stopped emitting it.
+caddy_in_live_path() {
+  [[ "$LIVE_VIA_CADDY" == "1" ]] && return 0
+  target_reaches_this_host
+}
+
+# Probe $TARGET the way a browser would: real DNS, no --resolve. Insecure (-k),
+# matching stage 10's semantics; stage 11 runs its own verifying probe. This is
+# the path users actually take, which may not be this host's Caddy at all: a
+# Tailscale service VIP, or DNS pointing at an entirely different machine.
+#
+# No-op when the name doesn't resolve, so the forced-Caddy probe stands alone
+# and the "test Caddy before DNS exists" case behaves exactly as it always has.
+probe_target_live() {
+  [[ "$LIVE_PROBE_DONE" == "1" ]] && return 0
+  LIVE_PROBE_DONE=1
+  [[ -z "$TARGET_IP" ]] && return 0
+  local insecure_flag=""
+  [[ "$TARGET_SCHEME" == "https" ]] && insecure_flag="-k"
+  LIVE_RC=0
+  LIVE_OUT="$(curl -sSI $insecure_flag --max-time 10 "$TARGET_SCHEME://$TARGET/" 2>&1)" || LIVE_RC=$?
+  if grep -qiE '^via:.*caddy' <<<"$LIVE_OUT"; then LIVE_VIA_CADDY=1; else LIVE_VIA_CADDY=0; fi
+  vlog "live probe: DNS → $TARGET_IP  rc=$LIVE_RC  via-caddy=$LIVE_VIA_CADDY"
+  vlog "$LIVE_OUT"
+}
+
+# Stage 1: name resolution. Two valid models: local-dev pins the name to
+# 127.0.0.1 in /etc/hosts; a deployed box resolves it via real DNS. Either is
+# a pass. Only a name that neither maps in /etc/hosts nor resolves at all is a
+# failure, since nothing could reach it. (The end-to-end stages still pin their probe
+# to 127.0.0.1 with --resolve so they test *this* host regardless of DNS, but
+# they now also probe the live path and flag it when the two disagree.) Records
+# what resolved into $TARGET_IP for those stages.
+stage_hosts() {
+  local matched_ip
+  matched_ip="$(awk -v h="$TARGET" '
+    $1 !~ /^#/ && NF >= 2 {
+      for (i = 2; i <= NF; i++) {
+        if ($i == h) { print $1; exit }
+      }
+    }' /etc/hosts)"
+  vlog "/etc/hosts match: ${matched_ip:-<none>}"
+  if [[ -n "$matched_ip" ]]; then
+    TARGET_IP="$matched_ip"
+    emit PASS "/etc/hosts maps '$TARGET' → $matched_ip"
+    return
+  fi
+  local dns_ip
+  dns_ip="$(resolve_name_host "$TARGET")"
+  vlog "DNS resolution: ${dns_ip:-<none>}"
+  if [[ -n "$dns_ip" ]]; then
+    TARGET_IP="$dns_ip"
+    emit PASS "'$TARGET' resolves via DNS → $dns_ip"
+    return
+  fi
+  emit FAIL "'$TARGET' has no /etc/hosts entry and does not resolve via DNS" \
+    "local dev: add '127.0.0.1  $TARGET' to /etc/hosts, or point real DNS at this host"
+}
+
+stage_caddy() {
+  if ! docker inspect --type container "$CADDY_CONTAINER" >/dev/null 2>&1; then
+    emit FAIL "Caddy container '$CADDY_CONTAINER' not found" \
+      "run 'docker compose up -d' in $PROJECT_ROOT"
+    return
+  fi
+  local state ports
+  state="$(docker inspect -f '{{.State.Status}}' "$CADDY_CONTAINER")"
+  ports="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$CADDY_CONTAINER")"
+  vlog "state=$state; ports=$ports"
+  if [[ "$state" != "running" ]]; then
+    emit FAIL "Caddy container is '$state'" \
+      "run 'docker compose up -d' in $PROJECT_ROOT"
+    return
+  fi
+  local missing=""
+  grep -q '"80/tcp":\[' <<<"$ports" || missing="$missing :80"
+  grep -q '"443/tcp":\[' <<<"$ports" || missing="$missing :443"
+  if [[ -n "$missing" ]]; then
+    emit FAIL "Caddy running but missing host port binding$missing" \
+      "check 'ports:' in $PROJECT_ROOT/docker-compose.yml"
+    return
+  fi
+  emit PASS "Caddy container running with :80 + :443 published"
+  CADDY_OK=1
+}
+
+stage_caddyfile() {
+  if [[ ! -r "$CADDYFILE" ]]; then
+    emit FAIL "Caddyfile not readable at $CADDYFILE"
+    return
+  fi
+  local parsed
+  parsed="$(parse_caddyfile_for_target)"
+  vlog "parsed: ${parsed:-<no match>}"
+  if [[ -z "$parsed" ]]; then
+    emit FAIL "no Caddyfile block routes '$TARGET'" \
+      "add '$TARGET' to a host list in $CADDYFILE (or a sites/*.caddy file imported from it) and reload Caddy"
+    return
+  fi
+  read -r UPSTREAM_HOST UPSTREAM_PORT UPSTREAM_SCHEME TARGET_SCHEME UPSTREAM_SNI <<<"$parsed"
+  [[ "$UPSTREAM_SNI" == "-" ]] && UPSTREAM_SNI=""
+  local sni_note=""
+  [[ -n "$UPSTREAM_SNI" ]] && sni_note=" (SNI: $UPSTREAM_SNI)"
+  emit PASS "Caddyfile routes '${TARGET_SCHEME}://$TARGET' → ${UPSTREAM_SCHEME}://$UPSTREAM_HOST:$UPSTREAM_PORT$sni_note"
+}
+
+stage_live_config() {
+  if [[ "$CADDY_OK" != "1" ]]; then
+    emit SKIP "live config check (Caddy not running)"
+    return
+  fi
+  if [[ -z "$UPSTREAM_HOST" ]]; then
+    emit SKIP "live config check (Caddyfile does not route '$TARGET')"
+    return
+  fi
+  # macOS bind-mount-stale gotcha: editors that save via atomic rename change
+  # the host file's inode, leaving Docker's file-level bind pointing at the
+  # dead inode and the file invisible inside the container. Catch this before
+  # the user tries to reload and sees a cryptic "no such file" error.
+  if ! docker exec "$CADDY_CONTAINER" test -f /etc/caddy/Caddyfile 2>/dev/null; then
+    emit FAIL "Caddyfile is not visible inside the Caddy container" \
+"$(cat <<EOF
+the file-level bind mount has gone stale, common on macOS when an editor
+saves via atomic rename (write-temp-then-rename swaps the inode and Docker's
+bind keeps pointing at the now-dead inode)
+fix: recreate the container so the mount re-resolves
+       docker compose -f $PROJECT_ROOT/docker-compose.yml up -d --force-recreate caddy
+EOF
+)"
+    return
+  fi
+  local loaded
+  loaded="$(docker exec "$CADDY_CONTAINER" wget -qO- http://127.0.0.1:2019/config/ 2>/dev/null || true)"
+  if [[ -z "$loaded" ]]; then
+    emit FAIL "could not read live config from Caddy admin API" \
+      "Caddy admin API on :2019 unreachable inside container"
+    return
+  fi
+  vlog "loaded config size: $(printf %s "$loaded" | wc -c | tr -d ' ') bytes"
+  if grep -Fq "\"$TARGET\"" <<<"$loaded"; then
+    emit PASS "Caddy's loaded config contains '$TARGET'"
+  else
+    emit FAIL "Caddyfile has '$TARGET' but loaded config does not" \
+      "reload: $PROJECT_ROOT/bin/reload"
+  fi
+}
+
+stage_upstream() {
+  if [[ -z "$UPSTREAM_HOST" ]]; then
+    emit SKIP "upstream container check (no upstream parsed)"
+    return
+  fi
+  if docker inspect --type container "$UPSTREAM_HOST" >/dev/null 2>&1; then
+    local state
+    state="$(docker inspect --type container -f '{{.State.Status}}' "$UPSTREAM_HOST")"
+    vlog "state=$state"
+    if [[ "$state" != "running" ]]; then
+      emit FAIL "upstream container '$UPSTREAM_HOST' is '$state'" \
+        "start it: 'docker compose up -d' in the upstream project's directory"
+      return
+    fi
+    emit PASS "upstream container '$UPSTREAM_HOST' running"
+    UPSTREAM_OK=1
+    if docker exec "$UPSTREAM_HOST" sh -c 'command -v caddy' >/dev/null 2>&1; then
+      UPSTREAM_IS_CADDY=1
+      vlog "upstream looks like Caddy (caddy binary present); SNI-based vhost selection possible"
+    fi
+    return
+  fi
+  # Not a container. On a blended box the upstream is often the host itself
+  # (a `reverse_proxy https://host.docker.internal:…` reaching the host's own
+  # Apache/nginx via the host-gateway, an /etc/hosts entry inside the
+  # container) or some other external DNS name. Treat it as a valid upstream
+  # if Caddy can resolve it; the reachability + vhost stages then test it for
+  # real over the network, exactly as they would a container.
+  if [[ "$CADDY_OK" == "1" ]]; then
+    local in_hosts gip
+    in_hosts="$(docker exec "$CADDY_CONTAINER" sh -c "grep -m1 -w '$UPSTREAM_HOST' /etc/hosts 2>/dev/null | awk '{print \$1}'" 2>/dev/null || true)"
+    if [[ -n "$in_hosts" ]]; then
+      emit PASS "upstream '$UPSTREAM_HOST' is the host (host-gateway / extra_hosts) → $in_hosts"
+      UPSTREAM_OK=1; UPSTREAM_IS_HOST=1
+      return
+    fi
+    gip="$(docker exec "$CADDY_CONTAINER" sh -c "getent hosts '$UPSTREAM_HOST' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
+    if [[ -n "$gip" ]]; then
+      emit PASS "upstream '$UPSTREAM_HOST' is an external/DNS target → $gip (not a container)"
+      UPSTREAM_OK=1; UPSTREAM_IS_HOST=1
+      return
+    fi
+  fi
+  emit FAIL "upstream '$UPSTREAM_HOST' is neither a container nor resolvable from Caddy" \
+"$(cat <<EOF
+container upstream: set 'container_name: $UPSTREAM_HOST' on the service and start its stack
+host upstream: reach the host's web server via host.docker.internal with
+               extra_hosts: ['host.docker.internal:host-gateway'] on the caddy service
+EOF
+)"
+}
+
+stage_network() {
+  if [[ "$UPSTREAM_OK" != "1" ]]; then
+    emit SKIP "shared network check (upstream not running)"
+    return
+  fi
+  if [[ "$UPSTREAM_IS_HOST" == "1" ]]; then
+    emit PASS "shared-network check N/A: upstream is the host/external target, not a container on '$PROXY_NETWORK'"
+    NETWORK_OK=1
+    return
+  fi
+  local nets
+  nets="$(docker inspect --type container -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$UPSTREAM_HOST")"
+  vlog "networks: $nets"
+  if ! grep -qw "$PROXY_NETWORK" <<<"$nets"; then
+    emit FAIL "upstream '$UPSTREAM_HOST' not attached to '$PROXY_NETWORK'" \
+      "in the upstream override add: networks: { $PROXY_NETWORK: {} } (long-form) + declare it external"
+    return
+  fi
+  emit PASS "upstream attached to '$PROXY_NETWORK' network"
+  NETWORK_OK=1
+
+  # Informational: list per-network aliases. Empty aliases on the project's
+  # default network are a red flag for the long-form/short-form merge bug
+  # (override replaced the base's `default:` and dropped its aliases).
+  if [[ "$VERBOSE" == "1" ]]; then
+    local other_nets
+    other_nets="$(tr ' ' '\n' <<<"$nets" | grep -v "^$PROXY_NETWORK$" | grep -v '^$' || true)"
+    if [[ -n "$other_nets" ]]; then
+      vlog "network aliases on non-proxy networks:"
+      while IFS= read -r net; do
+        [[ -z "$net" ]] && continue
+        local aliases
+        aliases="$(docker inspect --type container -f "{{range \$k,\$v := .NetworkSettings.Networks}}{{if eq \$k \"$net\"}}{{range \$v.Aliases}}{{.}} {{end}}{{end}}{{end}}" "$UPSTREAM_HOST" 2>/dev/null)"
+        vlog "  $net: ${aliases:-<none; possible long-form/short-form merge loss if base declares aliases>}"
+      done <<<"$other_nets"
+    fi
+  fi
+}
+
+stage_dns() {
+  if [[ "$CADDY_OK" != "1" || "$NETWORK_OK" != "1" ]]; then
+    emit SKIP "DNS-from-Caddy check (prerequisite stage failed)"
+    return
+  fi
+  # Resolve the way real traffic does: `getent hosts` honours the container's
+  # /etc/hosts (host-gateway entries) and ndots:0, so single-label container
+  # names hit Docker's embedded DNS and host-gateway names resolve too. We
+  # deliberately avoid busybox `nslookup` here: it ignores ndots and appends
+  # the host's search domains, so a wildcard like *.example silently hijacks
+  # the answer and produces a false "cannot resolve".
+  local ip
+  ip="$(docker exec "$CADDY_CONTAINER" sh -c "getent hosts '$UPSTREAM_HOST' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
+  vlog "getent → ${ip:-<none>}"
+  if [[ -n "$ip" ]]; then
+    if [[ "$UPSTREAM_IS_HOST" == "1" ]]; then
+      emit PASS "Caddy resolves '$UPSTREAM_HOST' → $ip (host-gateway / DNS)"
+    else
+      emit PASS "Caddy resolves '$UPSTREAM_HOST' → $ip via Docker DNS"
+    fi
+  else
+    emit FAIL "Caddy cannot resolve '$UPSTREAM_HOST'" \
+      "confirm '$UPSTREAM_HOST' is a container on '$PROXY_NETWORK' (network may have been recreated since attach), or a host-gateway/extra_hosts entry"
+  fi
+}
+
+# Run a curl probe from inside caddy-proxy mirroring how real traffic would
+# dial the upstream. For HTTPS upstreams, set the SNI to either the configured
+# `tls_server_name` or the dial hostname, and use --resolve so the SNI matches
+# the URL host while still hitting the upstream's container IP. For HTTP
+# upstreams, no SNI is involved, so dial the container directly.
+#
+# $1 = extra curl args (e.g. "-H 'Host: ...'").
+probe_from_caddy() {
+  local extra_args="$1"
+  if [[ "$UPSTREAM_SCHEME" == "https" ]]; then
+    local sni="${UPSTREAM_SNI:-$UPSTREAM_HOST}"
+    docker exec "$CADDY_CONTAINER" sh -c "
+      set -e
+      upstream_ip=\$(getent hosts $UPSTREAM_HOST | awk '{print \$1; exit}')
+      [ -z \"\$upstream_ip\" ] && { echo 'cannot resolve $UPSTREAM_HOST'; exit 3; }
+      curl -ksI --max-time 5 \
+        --resolve $sni:$UPSTREAM_PORT:\$upstream_ip \
+        $extra_args \
+        https://$sni:$UPSTREAM_PORT/ 2>&1
+    "
+  else
+    docker exec "$CADDY_CONTAINER" sh -c "
+      curl -sI --max-time 5 $extra_args http://$UPSTREAM_HOST:$UPSTREAM_PORT/ 2>&1
+    "
+  fi
+}
+
+stage_tcp_tls() {
+  if [[ "$CADDY_OK" != "1" || "$NETWORK_OK" != "1" ]]; then
+    emit SKIP "upstream-reachable check (prerequisite stage failed)"
+    return
+  fi
+  local out rc=0
+  out="$(probe_from_caddy "")" || rc=$?
+  vlog "rc=$rc"
+  vlog "$out"
+  local proto_label
+  if [[ "$UPSTREAM_SCHEME" == "https" ]]; then
+    proto_label="TLS (SNI: ${UPSTREAM_SNI:-$UPSTREAM_HOST})"
+  else
+    proto_label="HTTP"
+  fi
+  if grep -qE '^HTTP/' <<<"$out"; then
+    emit PASS "Caddy reaches $UPSTREAM_HOST:$UPSTREAM_PORT over $proto_label"
+    return
+  fi
+  local cls hint
+  cls="$(classify_tls_error "$out")"
+  hint="$(hint_for_failure "$cls")"
+  emit FAIL "Caddy cannot reach $UPSTREAM_HOST:$UPSTREAM_PORT over $proto_label  [$cls]" "$hint"
+}
+
+stage_vhost() {
+  if [[ "$CADDY_OK" != "1" || "$NETWORK_OK" != "1" ]]; then
+    emit SKIP "upstream vhost check (prerequisite stage failed)"
+    return
+  fi
+  local out rc=0
+  out="$(probe_from_caddy "-H 'Host: $TARGET'")" || rc=$?
+  vlog "rc=$rc"
+  vlog "$out"
+  local status_line location
+  status_line="$(grep -m1 -E '^[[:space:]]*HTTP/' <<<"$out" | sed 's/^[[:space:]]*//' || true)"
+  location="$(grep -m1 -iE '^[[:space:]]*Location:' <<<"$out" | sed 's/^[[:space:]]*[Ll]ocation:[[:space:]]*//' | tr -d '\r' || true)"
+  if [[ -z "$status_line" ]]; then
+    local cls hint
+    cls="$(classify_tls_error "$out")"
+    hint="$(hint_for_failure "$cls")"
+    emit FAIL "upstream gave no HTTP response with Host: $TARGET  [$cls]" "$hint"
+    return
+  fi
+  case "$status_line" in
+    *' 403 '*|*' 404 '*)
+      emit FAIL "upstream returned: $status_line  (wrong/empty vhost: name not served with content)" \
+"$(cat <<EOF
+the upstream's web server returned $status_line for Host '$TARGET'. Either:
+ (a) it doesn't recognise '$TARGET' as a vhost; add it as ServerName /
+     ServerAlias (Apache) or server_name (nginx), then reload the upstream; or
+ (b) the vhost IS configured but its DocumentRoot is missing or empty (a
+     present vhost with a non-existent docroot also 404s). Check the vhost's
+     DocumentRoot exists and has content on the upstream.
+EOF
+)"
+      ;;
+    *' 301 '*|*' 308 '*|*' 302 '*|*' 307 '*)
+      # "Double-TLS" auto-HTTPS only matters when we hit the upstream on :80
+      # AND it redirects to its own container name on https; at that point
+      # caddy-proxy would re-enter the loop. A 30x on :443 to any https URL
+      # is application-level and benign.
+      local loc_host
+      loc_host="$(sed -E 's|^https?://([^/]+).*|\1|' <<<"$location" | sed 's/:.*//')"
+      if [[ "$UPSTREAM_PORT" == "80" && "$location" == https://* && "$loc_host" == "$UPSTREAM_HOST" ]]; then
+        emit FAIL "upstream redirects to $location  (auto-HTTPS loop on :80)" \
+"$(cat <<EOF
+upstream's own auto-HTTPS is bouncing :80 → :443 of its container name
+caddy-proxy would re-enter the loop when it follows the redirect
+fixes:
+ (a) keep proxying to https://$UPSTREAM_HOST:443 (skip the upstream's :80)
+ (b) disable auto-HTTPS on the upstream and proxy here to http://$UPSTREAM_HOST:80
+     (then the upstream serves plain HTTP only)
+EOF
+)"
+      else
+        emit PASS "upstream serves '$TARGET' → $status_line"
+      fi
+      ;;
+    *' 502 '*|*' 503 '*|*' 504 '*)
+      emit FAIL "upstream returned: $status_line  (upstream's own backend is unreachable)" \
+"$(cat <<EOF
+the upstream container is up but whatever it proxies to internally is not
+check:  docker logs --tail 50 $UPSTREAM_HOST
+check sibling containers in the same project's compose stack are running
+EOF
+)"
+      ;;
+    *)
+      emit PASS "upstream serves '$TARGET' → $status_line"
+      ;;
+  esac
+}
+
+stage_e2e() {
+  if [[ "$CADDY_OK" != "1" ]]; then
+    emit SKIP "end-to-end check (Caddy not running)"
+    return
+  fi
+  local port insecure_flag label
+  if [[ "$TARGET_SCHEME" == "https" ]]; then
+    port=443; insecure_flag="-k"; label="curl -k"
+  else
+    port=80;  insecure_flag="";   label="curl"
+  fi
+  local out rc=0
+  out="$(curl -sSI $insecure_flag --max-time 10 --resolve "$TARGET:$port:127.0.0.1" "$TARGET_SCHEME://$TARGET/" 2>&1)" || rc=$?
+  vlog "rc=$rc"
+  vlog "$out"
+  local status_line
+  status_line="$(grep -m1 -E '^HTTP/' <<<"$out" || true)"
+  if [[ -z "$status_line" ]]; then
+    emit FAIL "no HTTP response from $TARGET_SCHEME://$TARGET/ via Caddy" \
+      "Caddy may be down or not routing; re-check stage 2 and the Caddyfile"
+    return
+  fi
+  E2E_OK=1
+
+  # The --resolve above pins the probe to this host so Caddy stays testable
+  # regardless of DNS. That silently answers the wrong question when the name
+  # resolves somewhere else, so compare against the path users actually take.
+  probe_target_live
+  if [[ -z "$TARGET_IP" ]] || caddy_in_live_path; then
+    emit PASS "End-to-end ($label): $status_line"
+    return
+  fi
+
+  local live_status
+  live_status="$(grep -m1 -E '^HTTP/' <<<"$LIVE_OUT" || true)"
+  if [[ -n "$live_status" ]]; then
+    emit PASS "End-to-end via Caddy, forced ($label): $status_line"
+    note "live path is NOT Caddy: '$TARGET' resolves to $TARGET_IP, which answers
+$live_status on its own. Stages 1-10 describe this host's Caddy,
+a path browsers bypass for this name."
+    return
+  fi
+  local cls
+  cls="$(classify_tls_error "$LIVE_OUT")"
+  emit FAIL "live path is broken: $TARGET_IP gives no HTTP response  [$cls]" \
+"$(cat <<EOF
+Caddy on this host is fine (forced probe: $status_line) but '$TARGET'
+resolves to $TARGET_IP, and that endpoint answers nothing. Whatever
+terminates the name (a Tailscale service, a load balancer, another host)
+is what's down; the Caddyfile is not the problem.
+EOF
+)"
+}
+
+stage_trust() {
+  if [[ "$TARGET_SCHEME" != "https" ]]; then
+    emit SKIP "CA-trust check (target is HTTP-only, so no TLS to verify)"
+    return
+  fi
+  if [[ "$CADDY_OK" != "1" ]]; then
+    emit SKIP "CA-trust check (Caddy not running)"
+    return
+  fi
+  if [[ "$E2E_OK" != "1" ]]; then
+    emit SKIP "CA-trust check (end-to-end via Caddy already failed; fix that first)"
+    return
+  fi
+
+  # Trust only matters for the endpoint a browser actually reaches. When that
+  # isn't Caddy, verifying Caddy's cert both mis-reports and hands out the wrong
+  # remedy: installing the local CA does nothing for a name Caddy never serves.
+  probe_target_live
+  if [[ -n "$TARGET_IP" ]] && ! caddy_in_live_path; then
+    local lout lrc=0
+    lout="$(curl -sSI --max-time 10 "https://$TARGET/" 2>&1)" || lrc=$?
+    vlog "live trust probe rc=$lrc"
+    vlog "$lout"
+    if [[ "$lrc" -eq 0 ]]; then
+      emit PASS "CA trust OK on the live path ($TARGET_IP, not Caddy)"
+      return
+    fi
+    local lcls lhint
+    lcls="$(classify_tls_error "$lout")"
+    if [[ "$lcls" == "cert-untrusted" ]]; then
+      lhint="the endpoint at $TARGET_IP presents a cert this host doesn't trust.
+Caddy is NOT in this path, so $PROJECT_ROOT/bin/copy-ca-cert will not help.
+Fix the cert on whatever terminates TLS for '$TARGET'"
+    else
+      lhint="$(hint_for_failure "$lcls")"
+    fi
+    emit FAIL "live path cert does not verify  [$lcls]" "$lhint"
+    return
+  fi
+
+  local out rc=0
+  out="$(curl -sSI --max-time 10 --resolve "$TARGET:443:127.0.0.1" "https://$TARGET/" 2>&1)" || rc=$?
+  vlog "rc=$rc"
+  vlog "$out"
+  if [[ "$rc" -ne 0 ]]; then
+    local cls hint
+    cls="$(classify_tls_error "$out")"
+    hint="$(hint_for_failure "$cls")"
+    emit FAIL "curl without -k failed  [$cls]" "$hint"
+    return
+  fi
+  local status_line
+  status_line="$(grep -m1 -E '^HTTP/' <<<"$out" || true)"
+  emit PASS "CA trust OK; ${status_line:-response received}"
+}
+
+# Enumerate every routable hostname in the Caddyfile (snippets skipped).
+# Strips http:// / https:// prefixes and optional :port suffixes so each
+# emitted name is what the user would diagnose. Order = order of appearance.
+list_caddyfile_hostnames() {
+  awk '
+    BEGIN { depth = 0; hosts = ""; in_snippet = 0 }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      gsub(/[[:space:]]+$/, "", line)
+      if (line == "") next
+
+      n_open  = gsub(/\{/, "{", line)
+      n_close = gsub(/\}/, "}", line)
+
+      if (depth == 0 && n_open > 0) {
+        prefix = line
+        sub(/[[:space:]]*\{.*$/, "", prefix)
+        hosts = hosts (hosts ? " " : "") prefix
+        if (hosts ~ /^[[:space:]]*\(/) {
+          in_snippet = 1
+        } else {
+          in_snippet = 0
+          k = split(hosts, parts, /[,[:space:]]+/)
+          for (i = 1; i <= k; i++) {
+            site = parts[i]
+            if (site == "") continue
+            sub(/^http:\/\//, "", site)
+            sub(/^https:\/\//, "", site)
+            sub(/:[0-9]+$/, "", site)
+            if (site != "") print site
+          }
+        }
+        depth += n_open - n_close
+        hosts = ""
+        next
+      }
+
+      if (depth == 0) {
+        hosts = hosts (hosts ? " " : "") line
+        next
+      }
+
+      depth += n_open - n_close
+      if (depth == 0) {
+        hosts = ""; in_snippet = 0
+      }
+    }
+  ' < <(expand_caddyfile)
+}
+
+reset_per_host_state() {
+  TARGET="$1"
+  STAGE_NUM=0
+  FAIL_COUNT=0
+  SKIP_COUNT=0
+  UPSTREAM_HOST=""
+  UPSTREAM_PORT=""
+  UPSTREAM_SCHEME="https"
+  UPSTREAM_SNI=""
+  TARGET_SCHEME="https"
+  UPSTREAM_IS_CADDY=0
+  UPSTREAM_IS_HOST=0
+  CADDY_OK=0
+  UPSTREAM_OK=0
+  NETWORK_OK=0
+  E2E_OK=0
+  TARGET_IP=""
+  LIVE_PROBE_DONE=0
+  LIVE_OUT=""
+  LIVE_RC=0
+  LIVE_VIA_CADDY=0
+}
+
+# Run the full diagnostic for $TARGET. After stage 5, if the upstream isn't
+# running, stop: every remaining stage gates on it. Returns:
+#   0  all checks passed (skips only, e.g. CA trust on an HTTP host, are OK)
+#   1  one or more real failures
+#   2  upstream container missing or not running (bailed early)
+run_one_diagnose() {
+  local host="$1"
+  reset_per_host_state "$host"
+
+  printf '%sDiagnosing:%s %s\n' "$C_BOLD" "$C_RESET" "$TARGET"
+  printf '%s\n' "──────────────────────────────────────────────────────────"
+
+  stage_hosts
+  stage_caddy
+  stage_caddyfile
+  stage_live_config
+  stage_upstream
+
+  local bailed=0
+  if [[ "$UPSTREAM_OK" != "1" ]]; then
+    printf '       %s↳ bailing: upstream must be running for stages 6-11 to be meaningful%s\n' "$C_DIM" "$C_RESET"
+    bailed=1
+  else
+    stage_network
+    stage_dns
+    stage_tcp_tls
+    stage_vhost
+    stage_e2e
+    stage_trust
+  fi
+
+  printf '%s\n' "──────────────────────────────────────────────────────────"
+  if [[ "$bailed" == "1" ]]; then
+    printf '%sStopped early%s: upstream not running. %d/%d stages reported.\n' \
+      "$C_SKIP" "$C_RESET" "$STAGE_NUM" 11
+    return 2
+  fi
+  if [[ "$FAIL_COUNT" -eq 0 && "$SKIP_COUNT" -eq 0 ]]; then
+    printf '%sAll %d stages passed.%s\n' "$C_PASS" "$STAGE_NUM" "$C_RESET"
+    return 0
+  fi
+  printf '%d passed, %s%d failed%s, %s%d skipped%s.\n' \
+    $((STAGE_NUM - FAIL_COUNT - SKIP_COUNT)) \
+    "$C_FAIL" "$FAIL_COUNT" "$C_RESET" \
+    "$C_SKIP" "$SKIP_COUNT" "$C_RESET"
+  [[ "$FAIL_COUNT" -eq 0 ]] && return 0 || return 1
+}
+
+run_all() {
+  local hosts=()
+  while IFS= read -r h; do
+    [[ -z "$h" ]] && continue
+    hosts+=("$h")
+  done < <(list_caddyfile_hostnames)
+
+  if [[ "${#hosts[@]}" -eq 0 ]]; then
+    echo "No hostnames found in $CADDYFILE." >&2
+    return 1
+  fi
+
+  local pass_hosts=() fail_hosts=() down_hosts=()
+  local first=1
+  for host in "${hosts[@]}"; do
+    [[ "$first" == "1" ]] || echo
+    first=0
+    local rc=0
+    run_one_diagnose "$host" || rc=$?
+    case "$rc" in
+      0) pass_hosts+=("$host") ;;
+      2) down_hosts+=("$host") ;;
+      *) fail_hosts+=("$host") ;;
+    esac
+  done
+
+  echo
+  printf '%s══════════════════════════════════════════════════════════%s\n' "$C_BOLD" "$C_RESET"
+  printf '%sSummary across %d hostname(s):%s\n' "$C_BOLD" "${#hosts[@]}" "$C_RESET"
+
+  printf '  %sPASS%s (%d):' "$C_PASS" "$C_RESET" "${#pass_hosts[@]}"
+  [[ "${#pass_hosts[@]}" -gt 0 ]] && printf ' %s' "${pass_hosts[@]}"
+  echo
+
+  if [[ "${#down_hosts[@]}" -gt 0 ]]; then
+    printf '  %sUPSTREAM-DOWN%s (%d):' "$C_SKIP" "$C_RESET" "${#down_hosts[@]}"
+    printf ' %s' "${down_hosts[@]}"
+    echo
+  fi
+
+  if [[ "${#fail_hosts[@]}" -gt 0 ]]; then
+    printf '  %sFAIL%s (%d):' "$C_FAIL" "$C_RESET" "${#fail_hosts[@]}"
+    printf ' %s' "${fail_hosts[@]}"
+    echo
+  fi
+
+  [[ "${#fail_hosts[@]}" -eq 0 ]] && return 0 || return 1
+}
+
+if [[ "$ALL_MODE" == "1" ]]; then
+  run_all
+  exit $?
+fi
+
+run_one_diagnose "$TARGET"
+exit $?

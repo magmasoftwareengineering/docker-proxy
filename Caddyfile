@@ -1,0 +1,101 @@
+# ─────────────────────────────────────────────────────────────────────
+# Local dev reverse proxy
+#
+# Routes :443 by Host: header to per-project Docker containers that
+# share the `caddy-proxy` external network. TLS terminates at Caddy
+# using its internal local CA; upstream connections use HTTPS-to-HTTPS
+# with insecure-skip-verify so each project's existing snakeoil cert
+# stays in place untouched.
+#
+# Why `header_up Host {http.request.host}` is in every block:
+#   By default, Caddy's reverse_proxy sets the outbound Host header to
+#   match the upstream's hostport (e.g. "my-project-web"). Backends
+#   that pick the served vhost by Host header (Apache NameVirtualHost,
+#   nginx server_name) then fall through to their default vhost and
+#   serve the wrong DocumentRoot: empty 403/404 pages from the
+#   *_default_:443 catch-all. Forcing the original request host
+#   through fixes it.
+#
+# Why there's no `tls_server_name` in the default snippet:
+#   Apache (and most backends) select the served vhost from the HTTP
+#   Host header, not the TLS SNI. The TLS handshake will pick whatever
+#   the upstream defaults to; the response is determined by Host. If
+#   you ever wire a backend that *does* select by SNI (typically when
+#   the upstream is itself Caddy with auto-HTTPS), add a static
+#   `tls_server_name` per block. Placeholders aren't accepted there,
+#   so it has to be one block per upstream hostname in that case. See
+#   sites/example.caddy for the pattern.
+#
+# Install / re-install the local CA in the host trust store:
+#   ./bin/copy-ca-cert     (auto-detects OS, SHA-1 idempotent)
+#
+# Shared snippets (deny_sensitive, security_headers, hsts) live in
+# snippets/*.conf and are imported per site block (see sites/example.caddy).
+#
+# Reload after editing this file or any sites/*.caddy:
+#   ./bin/reload
+#
+# Tidy formatting in place. caddy-proxy mounts this directory read-only, so
+# run a one-off container from the project root (same caddy:2-alpine tag the
+# Dockerfile uses):
+#   docker run --rm -v "$PWD":/w -w /w caddy:2-alpine caddy fmt --overwrite Caddyfile
+#
+# Diagnose a misbehaving hostname:
+#   ./bin/diagnose <hostname>           (add --verbose for detail)
+#   ./bin/diagnose --all                (sweep every routed hostname)
+# ─────────────────────────────────────────────────────────────────────
+{
+	log default {
+		output stdout
+		level DEBUG
+		format console
+		# The tls loggers are NOT optional noise: without them, certificate
+		# failures are completely silent. On 2026-09-08 a DNS-01 issuance for
+		# app.example.com failed repeatedly and produced ZERO log output:
+		# the only symptom was a stale lock file in caddy_data. `include` is a
+		# whitelist, so `http.log.access admin.api` alone discards every
+		# tls/ACME event, including hard errors.
+		#
+		# Renewals run unattended every ~60 days. A silent failure there is a
+		# site that stops working with nothing to explain why.
+		include http.log.access admin.api tls tls.issuance.acme tls.issuance.acme.acme_client
+	}
+	# Global directive overrides
+	import sites/*.caddy.global
+}
+
+# ────────── Shared snippets ──────────
+#
+# snippets/*.conf define named snippets (deny_sensitive, security_headers,
+# hsts). They are definitions only; nothing takes effect until a site block
+# imports one, so this glob is safe to load unconditionally.
+#
+# Opt-in per block rather than applied globally: `hsts` in particular must
+# never land on a dev hostname by accident (browsers cache it for a year),
+# and a block occasionally needs to serve something this proxy would
+# otherwise deny.
+import snippets/*.conf
+
+(https_proxy_defaults) {
+	tls
+	tls_insecure_skip_verify
+}
+
+# Common reverse-proxy options shared across all per-project blocks.
+# Used as: reverse_proxy https://<upstream>:443 { import https_upstream }
+(https_upstream) {
+	header_up Host {http.request.host}
+	transport http {
+		import https_proxy_defaults
+	}
+}
+
+# ────────── Per-project routing ──────────
+#
+# Real per-project site blocks live in sites/*.caddy, one file per project,
+# and are gitignored so this repo can be distributed without leaking local
+# routing. sites/example.caddy is checked in as a template.
+#
+# Caddy's glob imports don't error when no files match, so a fresh clone
+# with only the example present still loads cleanly.
+import sites/*.caddy

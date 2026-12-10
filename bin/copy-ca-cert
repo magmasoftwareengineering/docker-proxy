@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Copy the dev container's self-signed SSL cert into the host trust store so
+# browsers and HTTP clients accept the locally-issued certificates without
+# warnings.
+#
+# Auto-detects the host OS and, on Linux, the trust-store layout (RHEL vs
+# Debian family). Uses the cert's SHA-1 fingerprint to avoid adding a duplicate
+# entry on re-run when the container's cert hasn't changed.
+
+SCRIPT_NAME="$(basename "$0")"
+
+# Walk up from the script directory to find the project root, marked by a
+# .git entry (directory or file - file form is used by git worktrees and
+# submodules). Falls back to the script's grandparent if no .git is found,
+# so the script still works when run outside a git checkout.
+find_project_root() {
+  local dir
+  dir="$(cd "$(dirname "$0")" && pwd)"
+  while [[ "$dir" != "/" ]]; do
+    if [[ -e "$dir/.git" ]]; then
+      echo "$dir"
+      return 0
+    fi
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+
+PROJECT_ROOT="$(find_project_root)" || PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROJECT_NAME="$(basename "$PROJECT_ROOT" | tr '_' '-')"
+
+DEFAULT_SERVICE="caddy"
+DEFAULT_CERT_PATH="/data/caddy/pki/authorities/local/root.crt"
+
+TMP_FILE=""
+cleanup() {
+  if [[ -n "$TMP_FILE" && -f "$TMP_FILE" ]]; then
+    rm -f "$TMP_FILE"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [--os <macos|linux|windows>] [--service <name>] [--cert-path <path>] [-h|--help|/?]
+
+Copy the self-signed SSL certificate from a dev container and install it into
+the host operating system's trust store.
+
+The script auto-detects the host OS when --os is omitted, and on Linux
+auto-detects RHEL-derived vs Debian-derived trust-store layouts via
+/etc/os-release.
+
+Options:
+  --os <platform>     Target platform: macos, linux, or windows
+                      (default: auto-detected via uname / OSTYPE)
+  --service <name>    Docker Compose service to copy the cert from
+                      (default: $DEFAULT_SERVICE)
+  --cert-path <path>  Path to the cert file inside the container
+                      (default: $DEFAULT_CERT_PATH)
+  -h, --help, /?      Show this help message and exit
+
+Examples:
+  $SCRIPT_NAME                                    # Auto-detect everything
+  $SCRIPT_NAME --os linux                         # Force Linux mode
+  $SCRIPT_NAME --service caddy --cert-path /data/caddy/pki/authorities/local/root.crt
+EOF
+}
+
+detect_os() {
+  case "${OSTYPE:-}" in
+    darwin*)              echo "macos";   return ;;
+    linux*)               echo "linux";   return ;;
+    msys*|cygwin*|win32*) echo "windows"; return ;;
+  esac
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    Darwin)               echo "macos" ;;
+    Linux)                echo "linux" ;;
+    MINGW*|CYGWIN*|MSYS*) echo "windows" ;;
+    *)                    echo "unknown" ;;
+  esac
+}
+
+detect_linux_family() {
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case " ${ID:-} ${ID_LIKE:-} " in
+      *' rhel '*|*' fedora '*|*' centos '*|*' rocky '*|*' almalinux '*) echo "rhel";   return ;;
+      *' debian '*|*' ubuntu '*)                                        echo "debian"; return ;;
+    esac
+  fi
+  if command -v update-ca-trust >/dev/null 2>&1; then
+    echo "rhel"
+  elif command -v update-ca-certificates >/dev/null 2>&1; then
+    echo "debian"
+  else
+    echo "unknown"
+  fi
+}
+
+require_running_service() {
+  if ! grep -qx "$SERVICE" <<<"$(docker compose ps --status=running --services 2>/dev/null)"; then
+    echo "Error: docker compose service '$SERVICE' is not running." >&2
+    echo "Hint: start the stack with 'docker compose up -d' before re-running $SCRIPT_NAME." >&2
+    exit 1
+  fi
+}
+
+cert_sha1() {
+  openssl x509 -in "$1" -noout -fingerprint -sha1 \
+    | awk -F= '{print $2}' | tr -d ':'
+}
+
+install_macos() {
+  TMP_FILE="$(mktemp)"
+  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+
+  local sha1
+  sha1="$(cert_sha1 "$TMP_FILE")"
+  if grep -qi "SHA-1 hash: ${sha1}" <<<"$(sudo security find-certificate -a -Z \
+      /Library/Keychains/System.keychain 2>/dev/null)"; then
+    echo "Certificate (SHA-1 ${sha1}) is already trusted in System Keychain; nothing to do."
+    return
+  fi
+
+  sudo security add-trusted-cert -d -r trustRoot \
+    -k /Library/Keychains/System.keychain "$TMP_FILE"
+  echo "Certificate installed to macOS System Keychain (SHA-1 ${sha1})."
+}
+
+install_linux() {
+  local family
+  family="$(detect_linux_family)"
+
+  local anchor_dir
+  local -a update_cmd
+  case "$family" in
+    rhel)
+      anchor_dir="/etc/pki/ca-trust/source/anchors"
+      update_cmd=(sudo update-ca-trust)
+      ;;
+    debian)
+      anchor_dir="/usr/local/share/ca-certificates"
+      update_cmd=(sudo update-ca-certificates)
+      ;;
+    *)
+      echo "Error: could not detect Linux distribution family." >&2
+      echo "Expected RHEL- or Debian-derived (see /etc/os-release)." >&2
+      exit 1
+      ;;
+  esac
+
+  TMP_FILE="$(mktemp)"
+  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+  sudo install -m 0644 "$TMP_FILE" "${anchor_dir}/${PROJECT_NAME}.crt"
+  "${update_cmd[@]}"
+  echo "Certificate installed to ${anchor_dir}/${PROJECT_NAME}.crt and trust store rebuilt (${family} family)."
+}
+
+install_windows() {
+  TMP_FILE="$(mktemp 2>/dev/null || echo "${TEMP:-/tmp}/${PROJECT_NAME}.crt")"
+  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+
+  local sha1
+  sha1="$(cert_sha1 "$TMP_FILE")"
+  if grep -qi "${sha1}" <<<"$(certutil -store ROOT 2>/dev/null | tr -d ' ')"; then
+    echo "Certificate (SHA-1 ${sha1}) is already trusted in Windows ROOT store; nothing to do."
+    return
+  fi
+
+  certutil -addstore -f "ROOT" "$TMP_FILE"
+  echo "Certificate added to Windows ROOT store (SHA-1 ${sha1})."
+}
+
+OS=""
+SERVICE="$DEFAULT_SERVICE"
+CERT_PATH="$DEFAULT_CERT_PATH"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help|/?)
+      usage
+      exit 0
+      ;;
+    --os)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --os requires a value (macos, linux, or windows)." >&2
+        exit 1
+      fi
+      OS="$2"
+      shift 2
+      ;;
+    --service)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --service requires a value." >&2
+        exit 1
+      fi
+      SERVICE="$2"
+      shift 2
+      ;;
+    --cert-path)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --cert-path requires a value." >&2
+        exit 1
+      fi
+      CERT_PATH="$2"
+      shift 2
+      ;;
+    *)
+      echo "Error: Unknown option '$1'." >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$OS" ]]; then
+  OS="$(detect_os)"
+  if [[ "$OS" == "unknown" ]]; then
+    echo "Error: could not auto-detect OS; pass --os macos|linux|windows explicitly." >&2
+    exit 1
+  fi
+fi
+
+require_running_service
+
+case "$OS" in
+  macos)   install_macos   ;;
+  linux)   install_linux   ;;
+  windows) install_windows ;;
+  *)
+    echo "Error: Unsupported OS value '$OS'. Use macos, linux, or windows." >&2
+    exit 1
+    ;;
+esac

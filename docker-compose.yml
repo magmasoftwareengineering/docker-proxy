@@ -1,0 +1,43 @@
+services:
+  caddy:
+    # Built locally rather than pulled: the stock caddy image has no DNS
+    # provider modules, so it cannot solve ACME DNS-01 challenges. See
+    # Dockerfile and README § Cloudflare DNS-01 certs.
+    build: .
+    image: caddy-cloudflare:2-alpine
+    container_name: caddy-proxy
+    environment:
+      # Consumed by `tls { dns cloudflare {env.CLOUDFLARE_API_TOKEN} }` in
+      # sites/*.caddy. Set in a local, gitignored .env, never committed.
+      # Optional: hosts with no DNS-01 sites can leave it unset, and the
+      # default below keeps the stack starting cleanly on those.
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+    volumes:
+      # Mount the project directory (not the file) so editor atomic-rename saves
+      # survive the bind mount on macOS: file-level binds go stale when the
+      # host file's inode is swapped.
+      #
+      # Read-only: this directory also holds bin/ (bin/tailscale-cert runs on
+      # the host every day), .git, .env and host.local/, so a writable mount
+      # would let a compromised Caddy plant code the host later runs. Caddy
+      # only reads here; it writes its own state to /data and /config. Format
+      # the Caddyfile on the host instead (see the comment at its top).
+      - ./:/etc/caddy:ro
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    # Every request is an access-log line on stdout, and Docker's default
+    # json-file log is never rotated: by November 2026 it had reached 5 GB on
+    # each head, and `docker logs --since` (lb-origin's drain check) took
+    # minutes to read it. Five 100 MB files keep two to three days.
+    logging:
+      driver: json-file
+      options:
+        max-size: 100m
+        max-file: '5'
+    networks:
+      - caddy-proxy
+
+networks:
+  caddy-proxy:
+    name: caddy-proxy
+    driver: bridge

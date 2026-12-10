@@ -1,0 +1,75 @@
+# Example site definitions. Copy this file as sites/<project>.caddy and
+# replace the values. Files matching sites/*.caddy are glob-imported by the
+# parent Caddyfile, and your real per-project files are gitignored so this
+# repo can be distributed without leaking local routing.
+#
+# Every block below is commented out; uncomment + edit as a starting point.
+#
+# ───── Standard HTTPS upstream (Apache / nginx vhost by Host header) ─────
+# Uses the `https_upstream` snippet from the parent Caddyfile, which
+# preserves the inbound Host header so the backend's NameVirtualHost /
+# server_name selection picks the right vhost.
+#
+#example.test, www.example.test {
+#	tls internal
+#	reverse_proxy https://example-apache:443 {
+#		import https_upstream
+#	}
+#}
+
+# ───── Plain HTTP upstream (no TLS at all) ─────
+# Site address prefixed with http:// so Caddy only listens on :80 and skips
+# auto-HTTPS. `header_up Host` is belt-and-braces: for HTTP transports
+# Caddy preserves the inbound Host by default, but being explicit matches
+# the rest of the file.
+#
+#http://api.example.test {
+#	reverse_proxy http://example-api:80 {
+#		header_up Host {http.request.host}
+#	}
+#}
+
+# ───── Caddy upstream with auto-HTTPS (SNI gotcha) ─────
+# When the upstream is itself Caddy managing certs per hostname, it selects
+# the served cert by TLS SNI rather than Host header. Caddyfile placeholders
+# aren't allowed in `tls_server_name`, so it has to be one block per
+# upstream hostname with the SNI hard-coded.
+#
+#app.example.test {
+#	tls internal
+#	reverse_proxy https://example-caddy:443 {
+#		header_up Host {http.request.host}
+#		transport http {
+#			import https_proxy_defaults
+#			tls_server_name app.example.test
+#		}
+#	}
+#}
+
+# ───── Shared snippets: deny_sensitive / security_headers / hsts ─────
+# Defined in snippets/*.conf and glob-imported by the parent Caddyfile.
+# They are opt-in per block, so add them explicitly:
+#
+#example.test {
+#	tls internal
+#
+#	# Blocks .env, *.json, .ht*, and backup leftovers (*.bak,
+#	# *.bak-<date>, *~) before they reach the backend. Worth having even
+#	# when the backend denies them too, and as of 2026-09-26 the
+#	# containerised Apache images did not.
+#	import deny_sensitive
+#
+#	# CSP frame-ancestors, X-Frame-Options, nosniff, Referrer-Policy,
+#	# and strips the Server / X-Powered-By version banners. Safe on dev
+#	# hostnames.
+#	import security_headers
+#
+#	# PUBLIC HOSTNAMES ONLY: a browser caches HSTS for a year, so on a
+#	# dev name it outlives the block that sent it. Read the comment at
+#	# the top of snippets/security-headers.conf before using it.
+#	#import hsts
+#
+#	reverse_proxy https://example-apache:443 {
+#		import https_upstream
+#	}
+#}

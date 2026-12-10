@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fetch/renew Tailscale (Let's Encrypt) certs for the *.ts.net site(s) this
+# docker-proxy fronts, and gracefully reload Caddy if any changed.
+#
+# Why: a service on a *.ts.net name reached over the tailnet can't use Caddy's
+# `tls internal`: off-host clients (browsers, CI containers on other nodes)
+# don't trust this node's Caddy CA. Tailscale issues real, publicly-trusted
+# Let's Encrypt certs for ts.net names, so pointing `tls` at those files makes
+# the site verify everywhere with zero CA distribution. See README.md
+# § "Tailscale certs for *.ts.net sites".
+#
+# Domains are auto-discovered from the `tls .../tailscale-certs/<domain>.crt`
+# directives in sites/*.caddy, so this is per-host zero-config: it no-ops on
+# boxes with no ts.net sites.
+#
+# The macOS Tailscale CLI is sandboxed and can't write cert files to arbitrary
+# paths, but it CAN stream them to stdout ("-"), which this (non-sandboxed)
+# shell captures. We fetch cert+key in one call and split the PEM stream with
+# awk. No throwaway file, and the key is written straight to disk without
+# passing through a shell variable or the terminal.
+#
+# Run manually:  ./bin/tailscale-cert
+# Scheduled:     daily via a LaunchAgent (see README.md).
+
+PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DIR="$ROOT/tailscale-certs"
+MIN_VALIDITY=720h   # force re-issue when the cached cert has < 30 days left
+
+# Owner-only from the first byte. awk creates the temporary key file, and under
+# the default 022 umask it would be world-readable (0644) until the chmod 600
+# below. With 077 the directory is created 0700 and every file 0600. Caddy is
+# unaffected: it runs as root in the container and reads through the bind
+# mount. Note `mkdir -p` leaves an existing directory's mode alone; tighten one
+# created by an older version with `chmod 700 tailscale-certs`.
+umask 077
+
+# Discover ts.net domains referenced by the site configs (bash 3.2: no mapfile).
+DOMAINS="$(grep -rhoE 'tailscale-certs/[A-Za-z0-9._-]+\.crt' "$ROOT"/sites/*.caddy 2>/dev/null \
+  | sed -E 's#.*/([^/]+)\.crt#\1#' | sort -u || true)"
+
+if [ -z "$DOMAINS" ]; then
+  echo "no ts.net certs referenced in sites/*.caddy; nothing to do"
+  exit 0
+fi
+
+mkdir -p "$DIR"
+changed=0
+
+for D in $DOMAINS; do
+  tmpcrt="$DIR/.$D.crt.new"
+  tmpkey="$DIR/.$D.key.new"
+  rm -f "$tmpcrt" "$tmpkey"
+
+  # One call streams the fullchain certs then the private key to stdout; awk
+  # routes each PEM block to the right temp file by type (order-independent).
+  # `|| true` so a fetch failure falls through to the validation below rather
+  # than tripping `set -o pipefail`.
+  "$TS" cert --min-validity "$MIN_VALIDITY" --cert-file - --key-file - "$D" 2>/dev/null \
+    | awk -v crt="$tmpcrt" -v key="$tmpkey" '
+        /-----BEGIN CERTIFICATE-----/        { out = crt }
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----/ { out = key }
+        out                                  { print > out }
+        /-----END CERTIFICATE-----/          { out = "" }
+        /-----END [A-Z ]*PRIVATE KEY-----/   { out = "" }
+      ' || true
+
+  # Never overwrite good certs with garbage: validate before promoting.
+  if ! openssl x509 -in "$tmpcrt" -noout 2>/dev/null \
+     || ! openssl pkey -in "$tmpkey" -noout 2>/dev/null; then
+    rm -f "$tmpcrt" "$tmpkey"
+    echo "ERROR: failed to fetch a valid cert/key for $D; existing files left untouched" >&2
+    exit 1
+  fi
+
+  chmod 600 "$tmpkey"
+  before=""
+  [ -f "$DIR/$D.crt" ] && before="$(shasum -a 256 "$DIR/$D.crt" | cut -d' ' -f1)"
+  after="$(shasum -a 256 "$tmpcrt" | cut -d' ' -f1)"
+  mv "$tmpcrt" "$DIR/$D.crt"
+  mv "$tmpkey" "$DIR/$D.key"
+
+  if [ "$before" != "$after" ]; then
+    changed=1
+    echo "renewed $D"
+  else
+    echo "$D unchanged"
+  fi
+done
+
+if [ "$changed" = "1" ]; then
+  echo "reloading caddy"
+  docker compose -f "$ROOT/docker-compose.yml" -f "$ROOT/docker-compose.override.yml" \
+    exec -T caddy caddy reload --config /etc/caddy/Caddyfile --force
+else
+  echo "no changes, caddy reload skipped"
+fi

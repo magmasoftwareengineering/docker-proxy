@@ -1,0 +1,78 @@
+# Host-specific compose override. Copy to docker-compose.override.yml (which is
+# gitignored) and uncomment what this deployment needs. Only the lines between the
+# --8<-- markers are YAML; everything else is prose, so uncomment by block rather
+# than by stripping every "#". Nothing here belongs in
+# the tracked docker-compose.yml: these are properties of a particular box, not
+# of the project.
+
+services:
+  caddy:
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+
+    # Extra Caddy modules for this host, space-separated. The tracked Dockerfile
+    # takes CADDY_EXTRA_MODULES and appends each as --with, so the base image
+    # stays generic and a fresh clone builds without knowing what any one host
+    # sits behind.
+    #
+    # caddy-cloudflare-ip is what `trusted_proxies cloudflare` needs. Add the
+    # module and its directive TOGETHER: a directive without its module is a
+    # config parse failure, which takes the whole ingress down rather than
+    # degrading. The directive belongs in sites/*.caddy.global.
+    #
+    # --8<-- uncomment below (strip the leading "# ") --8<--
+    # build:
+    #   context: .
+    #   args:
+    #     CADDY_EXTRA_MODULES: github.com/WeidiDeng/caddy-cloudflare-ip@v0.0.0-20231130002422-f53b62aa13cb
+    # -->8-- end --8<--
+
+# IPv6 on the shared proxy network. Uncomment on any host that PUBLISHES ports to
+# the internet; a developer laptop publishes nothing and needs none of it.
+#
+# WHY IT MATTERS, because the symptom is baffling otherwise: Docker only installs
+# an ip6tables DNAT rule for a published port if the container actually has an
+# IPv6 address. Without one, `[::]:443` is served by the userland docker-proxy,
+# which RELAYS the connection and rewrites its source to the bridge gateway
+# (172.18.0.1). Anything downstream then sees the gateway instead of the real
+# peer: behind Cloudflare, `trusted_proxies cloudflare` has nothing it recognises
+# to strip, so every visitor is logged as 172.18.0.1.
+#
+# It presents as INTERMITTENT, which is the confusing part. IPv4 has a DNAT rule
+# and preserves the source, so requests that happen to arrive over IPv4 are
+# correct while IPv6 ones are not, and Cloudflare picks a transport per
+# connection. Observed on example.com: 12 of 20 requests mis-attributed,
+# interleaved with 8 correct ones in the same minutes.
+#
+# A site reached only over IPv4 will never show this. example.com had A records
+# and no AAAA, so it was fine for months; it broke the moment its name pointed at
+# something whose origin was also reachable over IPv6.
+#
+# The subnet must be valid HEX. `fd00:caddy:proxy::/64` is rejected with
+# "unexpected character, want colon", and since applying this recreates the
+# network, getting it wrong takes the ingress down until corrected. fd00:18
+# echoes the IPv4 bridge (172.18.0.0/16) as a mnemonic.
+#
+# Applying it recreates the network, so every container attached to it must be
+# detached and restarted. Expect a short outage:
+#   docker compose down
+#   docker network disconnect caddy-proxy <each-attached-container>
+#   docker network rm caddy-proxy
+#   docker compose up -d
+#   (then bring the attached stacks back up)
+#
+# Verify afterwards with `ip6tables -t nat -L DOCKER -n` (there should be a DNAT
+# line for each published port) and by checking that real client addresses,
+# not 172.18.0.1, reach the backend.
+#
+# --8<-- uncomment below (strip the leading "# ") --8<--
+# networks:
+#   caddy-proxy:
+#     enable_ipv6: true
+#     ipam:
+#       config:
+#         - subnet: 172.18.0.0/16
+#         - subnet: fd00:18::/64
+# -->8-- end --8<--
