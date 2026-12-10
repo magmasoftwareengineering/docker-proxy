@@ -35,10 +35,10 @@ DEFAULT_SERVICE="caddy"
 DEFAULT_CERT_PATH="/data/caddy/pki/authorities/local/root.crt"
 
 TMP_FILE=""
+RAW_FILE=""
 cleanup() {
-  if [[ -n "$TMP_FILE" && -f "$TMP_FILE" ]]; then
-    rm -f "$TMP_FILE"
-  fi
+  if [[ -n "$TMP_FILE" ]]; then rm -f "$TMP_FILE"; fi
+  if [[ -n "$RAW_FILE" ]]; then rm -f "$RAW_FILE"; fi
 }
 trap cleanup EXIT
 
@@ -114,9 +114,30 @@ cert_sha1() {
     | awk -F= '{print $2}' | tr -d ':'
 }
 
-install_macos() {
+# Read the container's certificate into $TMP_FILE.
+#
+# Streamed with `cat`, not `docker compose cp`: cp recreates a symlink as a
+# symlink on this machine, so a tampered container could point one at a local
+# file for the `sudo` below to read. The stream must hold exactly one PEM block,
+# and only openssl's own re-encoding of it is ever installed.
+# (MSYS_NO_PATHCONV stops Git Bash on Windows rewriting the container path.)
+fetch_cert() {
+  RAW_FILE="$(mktemp)"
   TMP_FILE="$(mktemp)"
-  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+  if ! MSYS_NO_PATHCONV=1 docker compose exec -T "$SERVICE" cat "$CERT_PATH" \
+      > "$RAW_FILE" </dev/null; then
+    echo "Error: could not read $CERT_PATH from service '$SERVICE'." >&2
+    exit 1
+  fi
+  if [[ "$(grep -c -- '-----BEGIN ' "$RAW_FILE" || true)" != 1 ]] \
+      || ! openssl x509 -in "$RAW_FILE" -out "$TMP_FILE" 2>/dev/null; then
+    echo "Error: $CERT_PATH in service '$SERVICE' is not a single PEM certificate." >&2
+    exit 1
+  fi
+}
+
+install_macos() {
+  fetch_cert
 
   local sha1
   sha1="$(cert_sha1 "$TMP_FILE")"
@@ -153,16 +174,14 @@ install_linux() {
       ;;
   esac
 
-  TMP_FILE="$(mktemp)"
-  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+  fetch_cert
   sudo install -m 0644 "$TMP_FILE" "${anchor_dir}/${PROJECT_NAME}.crt"
   "${update_cmd[@]}"
   echo "Certificate installed to ${anchor_dir}/${PROJECT_NAME}.crt and trust store rebuilt (${family} family)."
 }
 
 install_windows() {
-  TMP_FILE="$(mktemp 2>/dev/null || echo "${TEMP:-/tmp}/${PROJECT_NAME}.crt")"
-  docker compose cp "${SERVICE}:${CERT_PATH}" "$TMP_FILE"
+  fetch_cert
 
   local sha1
   sha1="$(cert_sha1 "$TMP_FILE")"

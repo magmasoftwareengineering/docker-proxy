@@ -47,8 +47,32 @@
 {
 	log default {
 		output stdout
-		level DEBUG
-		format console
+		level INFO
+		# Caddy already hides Cookie, Set-Cookie and Authorization. URLs and
+		# other headers are logged as they are, and they carry secrets too:
+		# password-reset and OAuth codes, WebSocket access tokens, API keys.
+		# Every query string goes, because a list of parameter names would
+		# always miss one. To trace a test request through this log, put a
+		# unique marker in its path or User-Agent instead.
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp "[?#].*" "?REDACTED"
+				request>headers>Referer regexp "[?#].*" "?REDACTED"
+				resp_headers>Location regexp "[?#].*" "?REDACTED"
+				resp_headers>Refresh delete
+				request>headers>Sec-Websocket-Protocol delete
+				request>headers>X-Api-Key delete
+				request>headers>X-Auth-Token delete
+				request>headers>X-Access-Token delete
+				request>headers>X-Csrf-Token delete
+				request>headers>X-Xsrf-Token delete
+				request>headers>X-Gitlab-Token delete
+				request>headers>X-Amz-Security-Token delete
+				request>headers>Cf-Access-Client-Secret delete
+				request>headers>Cf-Access-Jwt-Assertion delete
+			}
+		}
 		# The tls loggers are NOT optional noise: without them, certificate
 		# failures are completely silent. On 2026-09-08 a DNS-01 issuance for
 		# app.example.com failed repeatedly and produced ZERO log output:

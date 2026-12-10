@@ -57,12 +57,14 @@ DEFAULT_CONTAINER="caddy-proxy"
 DEFAULT_CERT_PATH="/data/caddy/pki/authorities/local/root.crt"
 KEYCHAIN="/Library/Keychains/System.keychain"
 
+RAW_TMP=""
 LOCAL_TMP=""
 FETCH_ERR=""
 
 cleanup() {
-  [[ -n "$LOCAL_TMP"  && -f "$LOCAL_TMP"  ]] && rm -f "$LOCAL_TMP"
-  [[ -n "$FETCH_ERR"  && -f "$FETCH_ERR"  ]] && rm -f "$FETCH_ERR"
+  if [[ -n "$RAW_TMP"   ]]; then rm -f "$RAW_TMP";   fi
+  if [[ -n "$LOCAL_TMP" ]]; then rm -f "$LOCAL_TMP"; fi
+  if [[ -n "$FETCH_ERR" ]]; then rm -f "$FETCH_ERR"; fi
 }
 trap cleanup EXIT
 
@@ -301,6 +303,7 @@ if ! $TARGET_SET; then
 fi
 
 # 1. Pull the root CA from the source host's running container.
+RAW_TMP="$(mktemp)"
 LOCAL_TMP="$(mktemp)"
 FETCH_ERR="$(mktemp)"
 
@@ -320,7 +323,7 @@ fi
 # which a non-interactive SSH shell often drops from PATH, so resolve the
 # binary explicitly on the source rather than trusting PATH. Container name and
 # cert path are passed as positional args to avoid quoting them into a string.
-if ! ssh "$SSH_SOURCE" sh -s "$CONTAINER" "$CERT_PATH" > "$LOCAL_TMP" 2>"$FETCH_ERR" <<'REMOTE'
+if ! ssh "$SSH_SOURCE" sh -s "$CONTAINER" "$CERT_PATH" > "$RAW_TMP" 2>"$FETCH_ERR" <<'REMOTE'
 d=$(command -v docker 2>/dev/null || true)
 if [ -z "$d" ]; then
   for p in /usr/local/bin/docker /opt/homebrew/bin/docker; do
@@ -339,13 +342,25 @@ then
   echo "Hint: check the container is running there (docker ps --filter name=$CONTAINER)." >&2
   exit 1
 fi
-if ! openssl x509 -in "$LOCAL_TMP" -noout >/dev/null 2>&1; then
-  echo "Error: what came back from '$SSH_SOURCE' is not a PEM certificate." >&2
+
+# The stream must hold exactly one PEM block. `openssl x509` only ever reads the
+# first, so anything after it would reach the CA bundle unexamined. From here on
+# only openssl's own re-encoding of that one certificate is used.
+if [[ "$(grep -c -- '-----BEGIN ' "$RAW_TMP" || true)" != 1 ]] \
+    || ! openssl x509 -in "$RAW_TMP" -out "$LOCAL_TMP" 2>/dev/null; then
+  echo "Error: what came back from '$SSH_SOURCE' is not a single PEM certificate." >&2
+  echo "Hint: verify the cert path inside the container: $CERT_PATH" >&2
+  exit 1
+fi
+if ! grep -qE '^[[:space:]]*CA:TRUE' <<<"$(openssl x509 -in "$LOCAL_TMP" -noout -text)"; then
+  echo "Error: the certificate from '$SSH_SOURCE' is not a CA certificate." >&2
   echo "Hint: verify the cert path inside the container: $CERT_PATH" >&2
   exit 1
 fi
 
 SHA1="$(cert_sha1 "$LOCAL_TMP")"
+echo "CA from '$SSH_SOURCE':"
+openssl x509 -in "$LOCAL_TMP" -noout -fingerprint -sha256 | sed 's/^/  /'
 
 # 2. Install into each requested store. Do the non-interactive Homebrew append
 #    first so that, when both are requested over SSH, Composer/git trust still
