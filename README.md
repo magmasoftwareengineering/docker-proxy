@@ -17,7 +17,8 @@ between local and prod.
 ## First-time setup
 
 ```bash
-cd ~/Developer/workspace/docker-proxy
+git clone https://github.com/magmasoftwareengineering/docker-proxy.git
+cd docker-proxy
 
 # The tracked docker-compose.yml publishes no ports; the host-specific
 # override does. Copy the template and adjust it for this machine.
@@ -26,15 +27,15 @@ docker compose up -d
 
 # Wait ~5 seconds for Caddy to generate its local root CA, then install it
 # into the host trust store. The helper auto-detects the host OS
-# (macOS / Linux / Windows) and is SHA-1 idempotent, so safe to re-run after
-# rebuilds; it'll no-op when the cert hasn't changed.
+# (macOS / Linux; Windows is untested) and is SHA-1 idempotent, so safe to
+# re-run after rebuilds; it'll no-op when the cert hasn't changed.
 ./bin/copy-ca-cert
 ```
 
-The CA persists in the `caddy_data` host volume so the trust survives
+The CA persists in the `caddy_data/` directory so the trust survives
 container rebuilds, and the script's SHA-1 dedup keeps the keychain clean.
 
-### Estate-specific files: `host.local/`
+### Deployment-specific files: `host.local/`
 
 Anything that describes one particular deployment, rather than the project,
 lives in `host.local/` at the repo root, which is gitignored. Tracked templates
@@ -48,28 +49,25 @@ cp -R host.local.example host.local
 a host needs before it can serve, in the form `<phase> <path> <mode> <owner>`,
 so deployment tooling can copy them from a host that already serves the stack.
 
-### Who can reach it: all interfaces by default
+### Who can reach it: this machine only, by default
 
-The template publishes `'80:80'` and `'443:443'`, which Docker binds on
-`0.0.0.0` (and `[::]`). Every local dev site behind the proxy is therefore
-reachable by anyone else on the same network, for example on café or client
-Wi-Fi, as long as they can guess or learn a hostname to send in the `Host:`
-header. To keep the proxy to this machine only, bind the ports to loopback in
-your `docker-compose.override.yml`:
+The template publishes the ports on `127.0.0.1`, so only this machine can reach
+your dev sites. On a host that serves other machines, such as a staging box or
+a node reached over a tailnet, publish on every interface instead, in
+`docker-compose.override.yml`:
 
 ```yaml
 services:
   caddy:
     ports:
-      - '127.0.0.1:80:80'
-      - '127.0.0.1:443:443'
-      - '[::1]:80:80'
-      - '[::1]:443:443'
+      - '80:80'
+      - '443:443'
 ```
 
-Then `docker compose up -d` to recreate the container. Leave the default in
-place on any host that serves other machines, such as a staging box or a node
-reached over a tailnet.
+Then `docker compose up -d` to recreate the container. Don't do this on a laptop:
+anyone on the same Wi-Fi could reach every site behind the proxy by sending the
+right `Host:` header. On Linux, Docker's published ports also bypass firewalls such
+as ufw.
 
 ## Topology: one Caddy CA per node
 
@@ -450,6 +448,7 @@ looks like:
 
 ```caddy
 your-host.example, www.your-host.example {
+    log
     tls internal
     reverse_proxy https://your-project-web:443 {
         import https_upstream
@@ -584,20 +583,30 @@ block in `sites/example.caddy` for the pattern.
 
 ## Re-trusting after a Caddy data wipe
 
-If you ever `docker compose down -v` (or otherwise blow away `caddy_data`),
-Caddy generates a fresh CA on next start. Re-run `./bin/copy-ca-cert` to add
-the new cert to the system trust store. The old one will still be present
-under its old SHA-1 but is harmless (nothing's signed against it any more).
+If you ever delete `caddy_data/`, Caddy generates a fresh CA on next start.
+Re-run `./bin/copy-ca-cert` to add the new certificate to the system trust
+store. (`docker compose down -v` does not delete it: `caddy_data/` is an ordinary
+directory, not a Docker volume.)
 
 ## Removing trust later
 
-If you ever uninstall this proxy:
+If you ever uninstall this proxy, do both halves. `caddy_data/` holds the CA's
+**private key**, and anyone who gets hold of it can impersonate any website to a
+machine that still trusts that CA.
 
 ```bash
+# 1. Stop trusting the CA (macOS), here and on any machine you copied it to
 sudo security delete-certificate -c "Caddy Local Authority" \
     /Library/Keychains/System.keychain
-docker compose down -v        # also drops the caddy_data volume
+
+# 2. Stop Caddy and delete its CA and certificates
+docker compose down
+sudo rm -rf caddy_data caddy_config
 ```
+
+If you used `copy-ca-cert-from --homebrew`, also remove the CA from the Homebrew
+bundle. On Linux, delete the certificate from your system's trusted
+certificates and refresh them (`update-ca-certificates` or `update-ca-trust`).
 
 ## Tailscale Funnel: enabling it per machine
 
@@ -628,8 +637,7 @@ the first is still settling is rejected rather than racing. Re-check
 **Verify a Funnel from outside the tailnet, not just locally.** A tailnet
 client reaches the same URL over a direct WireGuard path, so it succeeds
 whether Funnel is configured or not, and proves nothing about public
-reachability. On this estate the only genuinely off-tailnet client is an
-iPhone, which is precisely why it is the device to test with.
+reachability. A phone on mobile data, with Tailscale off, is an easy way to test.
 
 ### Caddy behind a Funnel
 

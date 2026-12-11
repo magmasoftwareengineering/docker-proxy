@@ -26,9 +26,8 @@ services:
       - ./caddy_data:/data
       - ./caddy_config:/config
     # Every request is an access-log line on stdout, and Docker's default
-    # json-file log is never rotated: by November 2026 it had reached 5 GB on
-    # each head, and `docker logs --since` (lb-origin's drain check) took
-    # minutes to read it. Five 100 MB files keep two to three days.
+    # json-file log is never rotated. On a busy host it reaches gigabytes in
+    # weeks, and `docker logs --since` then takes minutes to read it.
     logging:
       driver: json-file
       options:

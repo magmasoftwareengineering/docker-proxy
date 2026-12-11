@@ -20,8 +20,8 @@
 # cloudflare`, without which Caddy treats the Cloudflare edge as the client: it
 # appends that edge address to X-Forwarded-For, and any backend reading the
 # header right-to-left (Apache's mod_remoteip, most frameworks) then reports
-# every visitor as a Cloudflare IP. Observed on example.com, where the wiki's
-# rendered footer showed 172.70.85.21 for a real visitor.
+# every visitor as a Cloudflare IP. It shows up as
+# 172.64.0.0/13 addresses in the backend's logs.
 #
 # With it, Caddy fetches Cloudflare's published ranges, recognises the edge as
 # a proxy and resolves the real client, so there is no hard-coded IP list to go

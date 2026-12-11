@@ -11,6 +11,7 @@
 # server_name selection picks the right vhost.
 #
 #example.test, www.example.test {
+#	log
 #	tls internal
 #	reverse_proxy https://example-apache:443 {
 #		import https_upstream
@@ -55,8 +56,7 @@
 #
 #	# Blocks .env, *.json, .ht*, and backup leftovers (*.bak,
 #	# *.bak-<date>, *~) before they reach the backend. Worth having even
-#	# when the backend denies them too, and as of 2026-09-26 the
-#	# containerised Apache images did not.
+#	# when the backend denies them too.
 #	import deny_sensitive
 #
 #	# CSP frame-ancestors, X-Frame-Options, nosniff, Referrer-Policy,

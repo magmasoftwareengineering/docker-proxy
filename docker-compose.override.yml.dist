@@ -9,8 +9,10 @@ services:
   caddy:
     restart: unless-stopped
     ports:
-      - '80:80'
-      - '443:443'
+      # This machine only. On a host that serves other machines, use '80:80' and
+      # '443:443' instead, which publish on every network interface.
+      - '127.0.0.1:80:80'
+      - '127.0.0.1:443:443'
 
     # Extra Caddy modules for this host, space-separated. The tracked Dockerfile
     # takes CADDY_EXTRA_MODULES and appends each as --with, so the base image

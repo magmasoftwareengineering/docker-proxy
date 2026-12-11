@@ -4,8 +4,8 @@ caddy_data/
 
 # Per-project routing lives in sites/*.caddy and is local to each user's
 # machine. The example template is tracked as documentation.
-sites/*.caddy
-sites/*.caddy.global
+# Everything else in sites/ is ignored, so backup copies can't be committed.
+sites/*
 !sites/example.caddy
 
 # Host-specific compose override (e.g. a staging box): adds
@@ -26,7 +26,7 @@ tailscale-certs/
 # Per-host + secret. The tracked template is docker-compose.override.yml.dist.
 .env
 
-# Estate-specific files for this deployment, such as the manifest of
+# Files specific to this deployment, such as the manifest of
 # host-local files that deployment tooling reads. They name a deployment's
 # own hosts and sites, so they stay local. Start from the tracked
 # templates: cp -R host.local.example host.local

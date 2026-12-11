@@ -74,7 +74,7 @@
 			}
 		}
 		# The tls loggers are NOT optional noise: without them, certificate
-		# failures are completely silent. On 2026-09-08 a DNS-01 issuance for
+		# failures are completely silent. A DNS-01 issuance for
 		# app.example.com failed repeatedly and produced ZERO log output:
 		# the only symptom was a stale lock file in caddy_data. `include` is a
 		# whitelist, so `http.log.access admin.api` alone discards every
@@ -82,7 +82,10 @@
 		#
 		# Renewals run unattended every ~60 days. A silent failure there is a
 		# site that stops working with nothing to explain why.
-		include http.log.access admin.api tls tls.issuance.acme tls.issuance.acme.acme_client
+		#
+		# http.log.error is where a failed upstream (the reason behind a 502)
+		# is explained.
+		include http.log.access http.log.error admin.api tls tls.issuance.acme tls.issuance.acme.acme_client
 	}
 	# Global directive overrides
 	import sites/*.caddy.global
